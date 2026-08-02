@@ -6,6 +6,7 @@ import '../../config/app_routes.dart';
 import '../../models/scan_document.dart';
 import '../../services/file_service.dart';
 import '../../services/image_processing_service.dart';
+import '../../widgets/app_logo.dart';
 import '../../widgets/doc_card.dart';
 import '../pdf_gallery/pdf_gallery_screen.dart';
 import '../image_gallery/image_gallery_screen.dart';
@@ -37,6 +38,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
   VoidCallback? _onDeleteSelected;
   VoidCallback? _onCancelSelection;
   VoidCallback? _onShareSelected;
+  VoidCallback? _onCombinePdf;
 
   // Selection state for Tab 0 (Dokumen)
   final Set<String> _selectedDocIds = {};
@@ -62,12 +64,21 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
   void _initShareIntentHandling() {
     // Check for shared media on startup
     _checkSharedImage();
+    _checkQuickScanShortcut();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkSharedImage();
+      _checkQuickScanShortcut();
+    }
+  }
+
+  Future<void> _checkQuickScanShortcut() async {
+    final launchedFromShortcut = await ImageProcessingService().consumeQuickScanFlag();
+    if (launchedFromShortcut && mounted) {
+      _handleScan();
     }
   }
 
@@ -82,7 +93,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
     }
   }
 
-  void _onChildSelectionChange(bool isSelectMode, int count, VoidCallback onSelectAll, VoidCallback onDelete, VoidCallback onShare, VoidCallback onCancel) {
+  void _onChildSelectionChange(bool isSelectMode, int count, VoidCallback onSelectAll, VoidCallback onDelete, VoidCallback onShare, VoidCallback onCancel, [VoidCallback? onCombinePdf]) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       setState(() {
@@ -92,6 +103,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
         _onDeleteSelected = onDelete;
         _onShareSelected = onShare;
         _onCancelSelection = onCancel;
+        _onCombinePdf = onCombinePdf;
       });
     });
   }
@@ -105,11 +117,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       _onDeleteSelected = null;
       _onShareSelected = null;
       _onCancelSelection = null;
+      _onCombinePdf = null;
     });
   }
 
   void _updateGlobalSelection() {
     _selectedCount = _selectedDocIds.length;
+    _onCombinePdf = null;
     _onSelectAll = () {
       setState(() {
         if (_selectedDocIds.length == _filteredDocuments.length) {
@@ -299,7 +313,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       Navigator.pushNamed(
         context,
         AppRoutes.editor,
-        arguments: {'imagePaths': results},
+        arguments: {'imagePaths': results, 'fromScan': true},
       ).then((_) => _loadDocuments());
     }
   }
@@ -332,6 +346,12 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
                           onPressed: _onSelectAll,
                           child: const Text('Pilih Semua', style: TextStyle(fontWeight: FontWeight.bold)),
                         ),
+                        if (_onCombinePdf != null)
+                          IconButton(
+                            icon: const Icon(Icons.picture_as_pdf_rounded, color: AppColors.accent2),
+                            onPressed: _onCombinePdf,
+                            tooltip: 'Gabung jadi PDF',
+                          ),
                         IconButton(
                           icon: const Icon(Icons.share_rounded, color: AppColors.secondary),
                           onPressed: _onShareSelected,
@@ -347,31 +367,50 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
                   : Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        Row(
                           children: [
-                            Text(
-                              'DocScanner',
-                              style: theme.textTheme.displayMedium?.copyWith(
-                                color: AppColors.primary,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '${_documents.length} dokumen',
-                              style: theme.textTheme.bodyMedium,
+                            const AppLogoMark(size: 42),
+                            const SizedBox(width: 12),
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                AppWordmark(
+                                  fontSize: 24,
+                                  color: theme.brightness == Brightness.dark
+                                      ? AppColors.textPrimaryDark
+                                      : AppColors.primary,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${_documents.length} dokumen',
+                                  style: theme.textTheme.bodyMedium,
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                        IconButton(
-                          onPressed: () {
-                            setState(() => _isGridView = !_isGridView);
-                          },
-                          icon: Icon(
-                            _isGridView ? Icons.view_list_rounded : Icons.grid_view_rounded,
-                            color: AppColors.primary,
-                          ),
+                        Row(
+                          children: [
+                            IconButton(
+                              onPressed: () {
+                                setState(() => _isGridView = !_isGridView);
+                              },
+                              icon: Icon(
+                                _isGridView ? Icons.view_list_rounded : Icons.grid_view_rounded,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () {
+                                Navigator.pushNamed(context, AppRoutes.settings);
+                              },
+                              icon: const Icon(
+                                Icons.settings_rounded,
+                                color: AppColors.primary,
+                              ),
+                              tooltip: 'Pengaturan',
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -526,8 +565,26 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
           ),
           const SizedBox(height: 8),
           Text(
-            'Tap tombol Scan untuk mulai memindai',
+            'Pindai dokumen pertamamu — hasilnya\nlangsung tersimpan di sini.',
+            textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 24),
+          FilledButton.icon(
+            onPressed: _handleScan,
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.accent2,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+              shape: RoundedRectangleBorder(
+                borderRadius: AppRadius.buttonRadius,
+              ),
+            ),
+            icon: const Icon(Icons.document_scanner_rounded, size: 20),
+            label: const Text(
+              'Mulai Scan',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),
@@ -552,7 +609,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
             if (doc.pages.isNotEmpty) {
               Navigator.pushNamed(context, AppRoutes.editor, arguments: {
                 'imagePaths': doc.pages.map((p) => p.displayPath).toList(),
-              });
+                'documentId': doc.id,
+                'pageIds': doc.pages.map((p) => p.id).toList(),
+              }).then((_) => _loadDocuments());
             }
           },
           onDelete: () => _deleteDocument(doc),
@@ -580,7 +639,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
               if (doc.pages.isNotEmpty) {
                 Navigator.pushNamed(context, AppRoutes.editor, arguments: {
                   'imagePaths': doc.pages.map((p) => p.displayPath).toList(),
-                });
+                  'documentId': doc.id,
+                  'pageIds': doc.pages.map((p) => p.id).toList(),
+                }).then((_) => _loadDocuments());
               }
             },
             onDelete: () => _deleteDocument(doc),

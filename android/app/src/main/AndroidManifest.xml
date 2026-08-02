@@ -24,9 +24,17 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+            <!-- Static app shortcut: long-press the launcher icon for "Scan Cepat" -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.example.coba_aplikasi_flutter.QUICK_SCAN" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <!-- Intent Filter to receive shared images / pdfs -->
             <intent-filter>

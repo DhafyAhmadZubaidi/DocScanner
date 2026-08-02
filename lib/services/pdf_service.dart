@@ -4,16 +4,94 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'package:printing/printing.dart';
+import '../models/compression_level.dart';
+import 'image_processing_service.dart';
 
 /// PDF generation service — combines multiple scanned pages into a single PDF
 class PdfService {
-  /// Generate a PDF from multiple image paths
+  final ImageProcessingService _imageService = ImageProcessingService();
+
+  /// Generate a PDF from multiple image paths.
+  /// Each image is downscaled/recompressed per [level] before being embedded
+  /// so the resulting PDF is light enough to share/upload without a manual
+  /// compression step.
   ///
   /// Returns the path to the generated PDF file
   Future<String> generatePdf({
     required List<String> imagePaths,
     required String documentName,
     String? outputDir,
+    CompressionLevel level = CompressionLevel.medium,
+    bool showPageNumbers = false,
+    String? watermarkText,
+  }) async {
+    return _generatePdfInternal(
+      imagePaths: imagePaths,
+      documentName: documentName,
+      outputDir: outputDir,
+      maxDimension: level.maxDimension,
+      quality: level.quality,
+      showPageNumbers: showPageNumbers,
+      watermarkText: watermarkText,
+    );
+  }
+
+  /// Generate a PDF, iteratively lowering image quality/dimension until the
+  /// resulting file is at or under [targetSizeMb] (best effort — stops after
+  /// a bounded number of attempts if the target can't be reached).
+  Future<String> generatePdfWithSizeTarget({
+    required List<String> imagePaths,
+    required String documentName,
+    required double targetSizeMb,
+    String? outputDir,
+    bool showPageNumbers = false,
+    String? watermarkText,
+  }) async {
+    final targetBytes = (targetSizeMb * 1024 * 1024).round();
+    int maxDimension = CompressionLevel.large.maxDimension;
+    int quality = CompressionLevel.large.quality;
+
+    String path = await _generatePdfInternal(
+      imagePaths: imagePaths,
+      documentName: documentName,
+      outputDir: outputDir,
+      maxDimension: maxDimension,
+      quality: quality,
+      showPageNumbers: showPageNumbers,
+      watermarkText: watermarkText,
+    );
+    int size = await File(path).length();
+
+    for (int attempt = 0; attempt < 5; attempt++) {
+      if (size <= targetBytes || (maxDimension <= 700 && quality <= 35)) break;
+
+      quality = (quality - 12).clamp(35, 100);
+      maxDimension = (maxDimension - 250).clamp(700, 3000);
+
+      path = await _generatePdfInternal(
+        imagePaths: imagePaths,
+        documentName: documentName,
+        outputDir: outputDir,
+        maxDimension: maxDimension,
+        quality: quality,
+        showPageNumbers: showPageNumbers,
+        watermarkText: watermarkText,
+      );
+      size = await File(path).length();
+    }
+
+    return path;
+  }
+
+  Future<String> _generatePdfInternal({
+    required List<String> imagePaths,
+    required String documentName,
+    required int maxDimension,
+    required int quality,
+    String? outputDir,
+    bool showPageNumbers = false,
+    String? watermarkText,
   }) async {
     final pdf = pw.Document(
       author: 'DocScanner',
@@ -22,7 +100,12 @@ class PdfService {
     );
 
     for (final imagePath in imagePaths) {
-      final imageBytes = await File(imagePath).readAsBytes();
+      final compressedPath = await _imageService.compressForOutput(
+        imagePath,
+        maxDimension: maxDimension,
+        quality: quality,
+      );
+      final imageBytes = await File(compressedPath).readAsBytes();
       final image = pw.MemoryImage(imageBytes);
 
       pdf.addPage(
@@ -30,13 +113,53 @@ class PdfService {
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(0),
           build: (pw.Context context) {
-            return pw.Center(
-              child: pw.Image(
-                image,
-                fit: pw.BoxFit.contain,
-                width: PdfPageFormat.a4.width,
-                height: PdfPageFormat.a4.height,
-              ),
+            return pw.Stack(
+              children: [
+                pw.Center(
+                  child: pw.Image(
+                    image,
+                    fit: pw.BoxFit.contain,
+                    width: PdfPageFormat.a4.width,
+                    height: PdfPageFormat.a4.height,
+                  ),
+                ),
+                if (watermarkText != null && watermarkText.isNotEmpty)
+                  pw.Center(
+                    child: pw.Transform.rotate(
+                      angle: 0.5,
+                      child: pw.Opacity(
+                        opacity: 0.28,
+                        child: pw.Text(
+                          watermarkText,
+                          style: pw.TextStyle(
+                            fontSize: 42,
+                            color: PdfColors.grey800,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (showPageNumbers)
+                  pw.Positioned(
+                    bottom: 14,
+                    left: 0,
+                    right: 0,
+                    child: pw.Center(
+                      child: pw.Container(
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: pw.BoxDecoration(
+                          color: PdfColors.white,
+                          borderRadius: pw.BorderRadius.circular(4),
+                        ),
+                        child: pw.Text(
+                          '${context.pageNumber} / ${context.pagesCount}',
+                          style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey800),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             );
           },
         ),
@@ -70,25 +193,66 @@ class PdfService {
   Future<String> generateSinglePagePdf({
     required String imagePath,
     required String documentName,
+    CompressionLevel level = CompressionLevel.medium,
   }) async {
     return generatePdf(
       imagePaths: [imagePath],
       documentName: documentName,
+      level: level,
     );
   }
 
-  /// Add a signature image overlay to an existing PDF page image
-  /// Returns a new image path with the signature overlaid
-  Future<String> overlaySignatureOnImage({
-    required String documentImagePath,
-    required String signatureImagePath,
-    required double xPercent, // 0.0 - 1.0 position
-    required double yPercent,
-    required double widthPercent,
+  /// Re-rasterize and recompress an already-saved PDF at [pdfPath], overwriting
+  /// it in place. Set [targetSizeMb] to iteratively hit a size budget instead
+  /// of a fixed [level]. Returns the file size in bytes before and after.
+  Future<({int before, int after})> recompressExistingPdf(
+    String pdfPath, {
+    CompressionLevel level = CompressionLevel.medium,
+    double? targetSizeMb,
   }) async {
-    // This uses the image_processing_service for actual compositing
-    // The signature is placed at the specified percentage position
-    // For simplicity, we generate the PDF with the signature already baked in
-    return documentImagePath; // Placeholder — actual compositing in image service
+    final originalFile = File(pdfPath);
+    final beforeSize = await originalFile.length();
+    final pdfBytes = await originalFile.readAsBytes();
+
+    final tempDir = await getTemporaryDirectory();
+    final pageImagePaths = <String>[];
+    var pageIndex = 0;
+    await for (final page in Printing.raster(pdfBytes, dpi: 150)) {
+      final pngBytes = await page.toPng();
+      final tempPath = p.join(
+        tempDir.path,
+        'recompress_${DateTime.now().millisecondsSinceEpoch}_$pageIndex.png',
+      );
+      await File(tempPath).writeAsBytes(pngBytes);
+      pageImagePaths.add(tempPath);
+      pageIndex++;
+    }
+
+    try {
+      if (targetSizeMb != null) {
+        await generatePdfWithSizeTarget(
+          imagePaths: pageImagePaths,
+          documentName: p.basenameWithoutExtension(pdfPath),
+          outputDir: p.dirname(pdfPath),
+          targetSizeMb: targetSizeMb,
+        );
+      } else {
+        await generatePdf(
+          imagePaths: pageImagePaths,
+          documentName: p.basenameWithoutExtension(pdfPath),
+          outputDir: p.dirname(pdfPath),
+          level: level,
+        );
+      }
+    } finally {
+      for (final path in pageImagePaths) {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+      }
+    }
+
+    final afterSize = await File(pdfPath).length();
+    return (before: beforeSize, after: afterSize);
   }
 }

@@ -8,12 +8,6 @@ import 'package:permission_handler/permission_handler.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Set system UI overlay style for a cleaner look
-  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
-    statusBarColor: Colors.transparent,
-    statusBarIconBrightness: Brightness.dark,
-  ));
-
   if (Platform.isAndroid) {
     await Permission.storage.request();
     if (await Permission.manageExternalStorage.isDenied) {
@@ -39,8 +33,20 @@ class DocScannerApp extends StatelessWidget {
       themeMode: ThemeMode.system,
 
       // Routing
-      initialRoute: AppRoutes.home,
+      initialRoute: AppRoutes.splash,
       onGenerateRoute: AppRoutes.generateRoute,
+
+      // Status bar mengikuti brightness sistem (splash meng-override sendiri).
+      builder: (context, child) {
+        final brightness = MediaQuery.platformBrightnessOf(context);
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: (brightness == Brightness.dark
+                  ? SystemUiOverlayStyle.light
+                  : SystemUiOverlayStyle.dark)
+              .copyWith(statusBarColor: Colors.transparent),
+          child: child!,
+        );
+      },
     );
   }
 }

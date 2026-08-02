@@ -211,6 +211,101 @@ class FileService {
     }
   }
 
+  // ─── CACHE CLEANUP ────────────────────────────────────────
+
+  static const List<String> _junkSuffixes = [
+    '_bw',
+    '_magic',
+    '_gray',
+    '_rotated',
+    '_thumb',
+    '_cropped',
+    '_id_composite',
+    '_compressed',
+  ];
+
+  bool _isGeneratedVariant(String fileName) {
+    final base = p.basenameWithoutExtension(fileName);
+    return _junkSuffixes.any((suffix) => base.endsWith(suffix));
+  }
+
+  /// All file paths still referenced by saved documents — never treated as junk.
+  Future<Set<String>> _referencedPaths() async {
+    final docs = await loadDocuments();
+    final referenced = <String>{};
+    for (final doc in docs) {
+      if (doc.thumbnailPath != null) referenced.add(doc.thumbnailPath!);
+      for (final page in doc.pages) {
+        referenced.add(page.imagePath);
+        if (page.processedImagePath != null) {
+          referenced.add(page.processedImagePath!);
+        }
+      }
+    }
+    return referenced;
+  }
+
+  /// Leftover filter/rotate/crop variants and shared-image temp copies that
+  /// no saved document points to anymore.
+  Future<List<File>> _orphanedCacheFiles() async {
+    final referenced = await _referencedPaths();
+    final orphaned = <File>[];
+
+    final storage = await _storageDir;
+    await for (final entity in storage.list(recursive: true)) {
+      if (entity is File &&
+          _isGeneratedVariant(entity.path) &&
+          !referenced.contains(entity.path)) {
+        orphaned.add(entity);
+      }
+    }
+
+    try {
+      final tempDir = await getTemporaryDirectory();
+      if (await tempDir.exists()) {
+        await for (final entity in tempDir.list()) {
+          if (entity is File) {
+            final name = p.basename(entity.path);
+            final isTempJunk = name.startsWith('shared_image_') ||
+                name.startsWith('recompress_') ||
+                _isGeneratedVariant(name);
+            if (isTempJunk && !referenced.contains(entity.path)) {
+              orphaned.add(entity);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return orphaned;
+  }
+
+  /// Total bytes that [cleanupOrphanedCache] would reclaim, without deleting.
+  Future<int> calculateOrphanedCacheSize() async {
+    final files = await _orphanedCacheFiles();
+    int total = 0;
+    for (final file in files) {
+      try {
+        total += await file.length();
+      } catch (_) {}
+    }
+    return total;
+  }
+
+  /// Delete orphaned filter/rotate/crop/thumbnail variants and shared-image
+  /// temp copies. Returns the number of bytes freed.
+  Future<int> cleanupOrphanedCache() async {
+    final files = await _orphanedCacheFiles();
+    int freed = 0;
+    for (final file in files) {
+      try {
+        freed += await file.length();
+        await file.delete();
+      } catch (_) {}
+    }
+    return freed;
+  }
+
   /// Format file size to human-readable string
   String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';

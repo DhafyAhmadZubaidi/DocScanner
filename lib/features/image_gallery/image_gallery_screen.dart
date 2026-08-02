@@ -6,11 +6,16 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path/path.dart' as p;
 import '../../config/app_theme.dart';
 import '../../services/file_service.dart';
+import '../../services/image_processing_service.dart';
+import '../../services/pdf_service.dart';
+import '../../services/settings_service.dart';
+import '../../widgets/gallery_selection_callback.dart';
+import '../../widgets/pdf_name_dialog.dart';
 
 /// Screen that displays all saved images from Download/DocScanner/Foto
 class ImageGalleryScreen extends StatefulWidget {
   final bool isGridView;
-  final Function(bool isSelectMode, int count, VoidCallback onSelectAll, VoidCallback onDelete, VoidCallback onShare, VoidCallback onCancel)? onSelectionChange;
+  final GallerySelectionChanged? onSelectionChange;
 
   const ImageGalleryScreen({
     super.key,
@@ -43,6 +48,62 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
       _imageFiles = files;
       _isLoading = false;
     });
+  }
+
+  Future<void> _compressImage(File file, String name) async {
+    final beforeSize = await file.length();
+    if (!mounted) return;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(
+        child: CircularProgressIndicator(color: AppColors.primary),
+      ),
+    );
+
+    try {
+      final level = await SettingsService().loadCompressionLevel();
+      final compressedPath = await ImageProcessingService().compressForOutput(
+        file.path,
+        maxDimension: level.maxDimension,
+        quality: level.quality,
+      );
+      final compressedFile = File(compressedPath);
+      await file.writeAsBytes(await compressedFile.readAsBytes());
+      await compressedFile.delete();
+      final afterSize = await file.length();
+
+      if (!mounted) return;
+      Navigator.pop(context); // close loading dialog
+
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
+          title: const Text('Kompres Selesai'),
+          content: Text(
+            '"$name"\n${_fileService.formatBytes(beforeSize)} → ${_fileService.formatBytes(afterSize)}',
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      _loadImages();
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal kompres: $e'),
+          backgroundColor: AppColors.error,
+        ),
+      );
+    }
   }
 
   Future<void> _deleteImage(File file, String name) async {
@@ -92,6 +153,7 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
         _deleteSelected,
         _shareSelected,
         _cancelSelection,
+        _combineSelectedToPdf,
       );
     }
   }
@@ -107,6 +169,64 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
       ),
     );
     _cancelSelection();
+  }
+
+  Future<void> _combineSelectedToPdf() async {
+    if (_selectedPaths.isEmpty) return;
+    final paths = _selectedPaths.toList();
+
+    final settings = await SettingsService().loadSettings();
+    if (!mounted) return;
+
+    final defaultName =
+        'Gabungan_${DateTime.now().day}-${DateTime.now().month}-${DateTime.now().year}';
+    final result = await showPdfNameDialog(
+      context,
+      defaultName: defaultName,
+      defaultWatermarkText: settings.watermarkText,
+    );
+    if (result == null) return;
+    final pdfName = result.name;
+
+    setState(() => _isLoading = true);
+    try {
+      final pdfPath = settings.useCustomSizeTarget
+          ? await PdfService().generatePdfWithSizeTarget(
+              imagePaths: paths,
+              documentName: pdfName,
+              outputDir: '/storage/emulated/0/Download/DocScanner/PDF',
+              targetSizeMb: settings.targetSizeMb,
+              showPageNumbers: settings.showPageNumbers,
+              watermarkText: result.watermarkText,
+            )
+          : await PdfService().generatePdf(
+              imagePaths: paths,
+              documentName: pdfName,
+              outputDir: '/storage/emulated/0/Download/DocScanner/PDF',
+              level: settings.compressionLevel,
+              showPageNumbers: settings.showPageNumbers,
+              watermarkText: result.watermarkText,
+            );
+      final size = await File(pdfPath).length();
+
+      _cancelSelection();
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('PDF "$pdfName" dibuat (${_fileService.formatBytes(size)})'),
+          backgroundColor: AppColors.secondary,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isLoading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal membuat PDF: $e'), backgroundColor: AppColors.error),
+        );
+      }
+    }
   }
 
   void _selectAll() {
@@ -285,6 +405,11 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
                 leading: const Icon(Icons.edit_rounded, color: AppColors.accent1),
                 title: const Text('Rename', style: TextStyle(color: Colors.white)),
                 onTap: () { Navigator.pop(ctx); _renameImage(file, name); },
+              ),
+              ListTile(
+                leading: const Icon(Icons.compress_rounded, color: AppColors.accent2),
+                title: const Text('Kompres', style: TextStyle(color: Colors.white)),
+                onTap: () { Navigator.pop(ctx); _compressImage(file, name); },
               ),
               ListTile(
                 leading: const Icon(Icons.share_rounded, color: AppColors.secondary),

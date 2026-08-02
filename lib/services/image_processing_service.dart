@@ -78,6 +78,17 @@ class ImageProcessingService {
     }
   }
 
+  /// Check + clear whether the app was just launched via the "Scan Cepat"
+  /// Android App Shortcut, so Home can jump straight into scanning.
+  Future<bool> consumeQuickScanFlag() async {
+    try {
+      final result = await platform.invokeMethod('consumeQuickScanFlag');
+      return result == true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /// Trigger Native ML Kit Document Scanner
   /// Returns list of scanned image paths
   Future<List<String>> scanDocument() async {
@@ -142,6 +153,28 @@ class ImageProcessingService {
 
 
 
+  /// Downscale + recompress an image for lighter PDF/image output.
+  /// Only resizes down (never upscales) if the image already fits [maxDimension].
+  Future<String> compressForOutput(
+    String imagePath, {
+    required int maxDimension,
+    required int quality,
+  }) async {
+    final bytes = await File(imagePath).readAsBytes();
+    var image = img.decodeImage(bytes);
+    if (image == null) throw Exception('Failed to decode image');
+
+    if (image.width > maxDimension || image.height > maxDimension) {
+      image = img.copyResize(
+        image,
+        width: image.width >= image.height ? maxDimension : null,
+        height: image.height > image.width ? maxDimension : null,
+      );
+    }
+
+    return await _saveProcessed(imagePath, image, 'compressed', quality: quality);
+  }
+
   /// Generate a small thumbnail for document cards
   Future<String> generateThumbnail(String imagePath, {int maxSize = 300}) async {
     final bytes = await File(imagePath).readAsBytes();
@@ -195,13 +228,14 @@ class ImageProcessingService {
 
   /// Save a processed image alongside the original
   Future<String> _saveProcessed(
-      String originalPath, img.Image image, String suffix) async {
+      String originalPath, img.Image image, String suffix,
+      {int quality = 90}) async {
     final dir = File(originalPath).parent.path;
     final baseName =
         originalPath.split(Platform.pathSeparator).last.split('.').first;
     final outputPath = '$dir${Platform.pathSeparator}${baseName}_$suffix.jpg';
 
-    final Uint8List encoded = img.encodeJpg(image, quality: 90);
+    final Uint8List encoded = img.encodeJpg(image, quality: quality);
     await File(outputPath).writeAsBytes(encoded);
 
     return outputPath;

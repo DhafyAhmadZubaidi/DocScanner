@@ -31,6 +31,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val TAG = "NativeKotlin"
     private val executor = Executors.newSingleThreadExecutor()
     private var sharedImagePaths: MutableList<String> = mutableListOf()
+    private var pendingQuickScan = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,6 +44,10 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun handleIntent(intent: Intent) {
+        if (intent.action == "com.example.coba_aplikasi_flutter.QUICK_SCAN") {
+            Log.d(TAG, "Dibuka via App Shortcut Scan Cepat")
+            pendingQuickScan = true
+        }
         if (Intent.ACTION_SEND == intent.action && intent.type?.startsWith("image/") == true) {
             Log.d(TAG, "Menerima Shared Intent (single) dari aplikasi lain!")
             (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let { uri ->
@@ -126,6 +131,11 @@ class MainActivity : FlutterFragmentActivity() {
                 "scanDocument" -> {
                     Log.d(TAG, "Memulai scan dokumen via ML Kit Native")
                     startDocumentScanner(result)
+                }
+                "consumeQuickScanFlag" -> {
+                    val flag = pendingQuickScan
+                    pendingQuickScan = false
+                    result.success(flag)
                 }
                 else -> result.notImplemented()
             }

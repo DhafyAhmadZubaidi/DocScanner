@@ -8,11 +8,14 @@ import '../features/id_card/id_card_screen.dart';
 import '../features/signature/signature_screen.dart';
 import '../features/signature/signature_gallery_screen.dart';
 import '../features/signature/signature_overlay_screen.dart';
+import '../features/settings/settings_screen.dart';
+import '../features/splash/splash_screen.dart';
 
 /// Named route constants
 class AppRoutes {
   AppRoutes._();
 
+  static const String splash = '/splash';
   static const String home = '/';
   static const String camera = '/camera';
   static const String crop = '/crop';
@@ -22,11 +25,20 @@ class AppRoutes {
   static const String signature = '/signature';
   static const String signatureGallery = '/signature-gallery';
   static const String signatureOverlay = '/signature-overlay';
+  static const String settings = '/settings';
 
 
   /// Generate route from settings
   static Route<dynamic> generateRoute(RouteSettings settings) {
     switch (settings.name) {
+      case splash:
+        // Route awal — tanpa transisi (splash menangani fade ke Home sendiri).
+        return PageRouteBuilder(
+          settings: settings,
+          pageBuilder: (context, animation, secondaryAnimation) =>
+              const SplashScreen(),
+        );
+
       case home:
         return _buildRoute(const HomeScreen(), settings);
 
@@ -41,7 +53,12 @@ class AppRoutes {
       case editor:
         final args = settings.arguments as Map<String, dynamic>;
         return _buildRoute(
-          EditorScreen(imagePaths: args['imagePaths'] as List<String>),
+          EditorScreen(
+            imagePaths: args['imagePaths'] as List<String>,
+            fromScan: args['fromScan'] as bool? ?? false,
+            documentId: args['documentId'] as String?,
+            pageIds: args['pageIds'] as List<String>?,
+          ),
           settings,
         );
 
@@ -77,7 +94,8 @@ class AppRoutes {
           settings,
         );
 
-
+      case AppRoutes.settings:
+        return _buildRoute(const SettingsScreen(), settings);
 
       default:
         return _buildRoute(const HomeScreen(), settings);

@@ -43,5 +43,5 @@ flutter {
 dependencies {
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.0")
-    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
+    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
 }

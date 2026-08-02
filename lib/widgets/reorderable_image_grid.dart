@@ -12,6 +12,11 @@ class ReorderableImageGrid extends StatefulWidget {
   final Set<int> selectedIndices;
   final ValueChanged<int>? onSelect;
 
+  /// Long-press on a tile (outside select mode) — shows a per-item action
+  /// menu (delete, move to group, share, select) without first opening the
+  /// single-page view.
+  final ValueChanged<int>? onLongPressItem;
+
   const ReorderableImageGrid({
     super.key,
     required this.imagePaths,
@@ -21,6 +26,7 @@ class ReorderableImageGrid extends StatefulWidget {
     this.isSelectMode = false,
     this.selectedIndices = const {},
     this.onSelect,
+    this.onLongPressItem,
   });
 
   @override
@@ -82,50 +88,62 @@ class _ReorderableImageGridState extends State<ReorderableImageGrid> {
         widget.onReorder(details.data, index);
       },
       builder: (context, candidateData, rejectedData) {
-        return LongPressDraggable<int>(
-          data: index,
-          delay: const Duration(milliseconds: 200),
-          hapticFeedbackOnStart: true,
-          feedback: Material(
-            color: Colors.transparent,
-            elevation: 8,
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            child: SizedBox(
-              width: (MediaQuery.of(context).size.width - 34) / 2,
-              height: (MediaQuery.of(context).size.width - 34) / 2 / 0.75,
-              child: _GridImageTile(
-                imagePath: imagePath,
-                pageNumber: index + 1,
-                isSelected: true,
-                isDragging: true,
-                isSelectMode: false,
-                isChecked: false,
-              ),
+        // The whole tile handles tap (view/select) and long-press (action
+        // menu). Reordering is started from the small drag-handle icon only,
+        // so it doesn't compete with long-press for the same gesture.
+        return Stack(
+          children: [
+            GestureDetector(
+              onTap: () {
+                if (widget.isSelectMode && widget.onSelect != null) {
+                  widget.onSelect!(index);
+                } else {
+                  widget.onTap(index);
+                }
+              },
+              onLongPress: widget.isSelectMode
+                  ? null
+                  : () => widget.onLongPressItem?.call(index),
+              child: tileWidget,
             ),
-          ),
-          childWhenDragging: Opacity(
-            opacity: 0.3,
-            child: tileWidget,
-          ),
-          onDragStarted: () => setState(() => _dragIndex = index),
-          onDragEnd: (_) => setState(() {
-            _dragIndex = null;
-            _hoverIndex = null;
-          }),
-          onDraggableCanceled: (_, _) => setState(() {
-            _dragIndex = null;
-            _hoverIndex = null;
-          }),
-          child: GestureDetector(
-            onTap: () {
-              if (widget.isSelectMode && widget.onSelect != null) {
-                widget.onSelect!(index);
-              } else {
-                widget.onTap(index);
-              }
-            },
-            child: tileWidget,
-          ),
+            if (!widget.isSelectMode)
+              Positioned(
+                top: 6,
+                right: 6,
+                width: 28,
+                height: 28,
+                child: Draggable<int>(
+                  data: index,
+                  feedback: Material(
+                    color: Colors.transparent,
+                    elevation: 8,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    child: SizedBox(
+                      width: (MediaQuery.of(context).size.width - 34) / 2,
+                      height: (MediaQuery.of(context).size.width - 34) / 2 / 0.75,
+                      child: _GridImageTile(
+                        imagePath: imagePath,
+                        pageNumber: index + 1,
+                        isSelected: true,
+                        isDragging: true,
+                        isSelectMode: false,
+                        isChecked: false,
+                      ),
+                    ),
+                  ),
+                  onDragStarted: () => setState(() => _dragIndex = index),
+                  onDragEnd: (_) => setState(() {
+                    _dragIndex = null;
+                    _hoverIndex = null;
+                  }),
+                  onDraggableCanceled: (_, _) => setState(() {
+                    _dragIndex = null;
+                    _hoverIndex = null;
+                  }),
+                  child: Container(color: Colors.transparent),
+                ),
+              ),
+          ],
         );
       },
     );

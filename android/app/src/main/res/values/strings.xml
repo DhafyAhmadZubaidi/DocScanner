@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_scan_short_label">Scan Cepat</string>
+    <string name="quick_scan_long_label">Scan Dokumen Cepat</string>
+</resources>

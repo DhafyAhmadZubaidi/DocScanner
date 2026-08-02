@@ -8,12 +8,16 @@ import 'package:path/path.dart' as p;
 import 'package:printing/printing.dart';
 import '../../config/app_theme.dart';
 import '../../services/file_service.dart';
+import '../../services/pdf_service.dart';
+import '../../services/settings_service.dart';
+import '../../widgets/gallery_selection_callback.dart';
+import 'pdf_page_editor_screen.dart';
 
 /// Screen that displays all saved PDFs from Download/DocScanner/PDF
 /// Allows users to open, share, and delete PDFs directly from the app.
 class PdfGalleryScreen extends StatefulWidget {
   final bool isGridView;
-  final Function(bool isSelectMode, int count, VoidCallback onSelectAll, VoidCallback onDelete, VoidCallback onShare, VoidCallback onCancel)? onSelectionChange;
+  final GallerySelectionChanged? onSelectionChange;
 
   const PdfGalleryScreen({
     super.key,
@@ -65,6 +69,55 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       _pdfFiles = files;
       _isLoading = false;
     });
+  }
+
+  Future<void> _compressPdf(File file, String name) async {
+    if (!mounted) return;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(
+        child: CircularProgressIndicator(color: AppColors.primary),
+      ),
+    );
+
+    try {
+      final level = await SettingsService().loadCompressionLevel();
+      final result =
+          await PdfService().recompressExistingPdf(file.path, level: level);
+      _thumbnailCache.remove(file.path);
+
+      if (!mounted) return;
+      Navigator.pop(context); // close loading dialog
+
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
+          title: const Text('Kompres Selesai'),
+          content: Text(
+            '"$name"\n${_fileService.formatBytes(result.before)} → ${_fileService.formatBytes(result.after)}',
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      _loadPdfs();
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal kompres: $e'),
+          backgroundColor: AppColors.error,
+        ),
+      );
+    }
   }
 
   Future<void> _deletePdf(File file, String name) async {
@@ -304,7 +357,8 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       builder: (ctx) => SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Column(
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               // Handle bar
@@ -364,6 +418,29 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
                 },
               ),
               ListTile(
+                leading: const Icon(Icons.compress_rounded, color: AppColors.accent2),
+                title: const Text('Kompres', style: TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _compressPdf(file, info['name'] as String);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.edit_note_rounded, color: AppColors.primaryLight),
+                title: const Text('Edit Halaman', style: TextStyle(color: Colors.white)),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final changed = await Navigator.push<bool>(
+                    context,
+                    MaterialPageRoute(builder: (_) => PdfPageEditorScreen(pdfPath: file.path)),
+                  );
+                  if (changed == true) {
+                    _thumbnailCache.remove(file.path);
+                    _loadPdfs();
+                  }
+                },
+              ),
+              ListTile(
                 leading: const Icon(Icons.share_rounded, color: AppColors.secondary),
                 title: const Text('Bagikan', style: TextStyle(color: Colors.white)),
                 onTap: () {
@@ -380,6 +457,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
                 },
               ),
             ],
+            ),
           ),
         ),
       ),
