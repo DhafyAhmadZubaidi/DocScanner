@@ -3,11 +3,51 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 
+/// Decodes, rotates clockwise by [angle] degrees, and re-encodes as JPEG.
+/// Runs off the UI isolate via [compute] since decode/resize/encode on a
+/// full-resolution photo is CPU-heavy enough to freeze the UI otherwise.
+Uint8List _rotateImageBytes((Uint8List bytes, int angle) args) {
+  var image = img.decodeImage(args.$1);
+  if (image == null) throw Exception('Failed to decode image');
+  image = img.copyRotate(image, angle: args.$2);
+  return img.encodeJpg(image, quality: 90);
+}
+
+Uint8List _cropImageBytes(
+    (Uint8List bytes, int x, int y, int width, int height) args) {
+  var image = img.decodeImage(args.$1);
+  if (image == null) throw Exception('Failed to decode image');
+  image = img.copyCrop(image, x: args.$2, y: args.$3, width: args.$4, height: args.$5);
+  return img.encodeJpg(image, quality: 90);
+}
+
+Uint8List _compressImageBytes((Uint8List bytes, int maxDimension, int quality) args) {
+  var image = img.decodeImage(args.$1);
+  if (image == null) throw Exception('Failed to decode image');
+  if (image.width > args.$2 || image.height > args.$2) {
+    image = img.copyResize(
+      image,
+      width: image.width >= image.height ? args.$2 : null,
+      height: image.height > image.width ? args.$2 : null,
+    );
+  }
+  return img.encodeJpg(image, quality: args.$3);
+}
+
+Uint8List _thumbnailImageBytes((Uint8List bytes, int maxSize) args) {
+  var image = img.decodeImage(args.$1);
+  if (image == null) throw Exception('Failed to decode image');
+  image = img.copyResize(
+    image,
+    width: image.width > image.height ? args.$2 : null,
+    height: image.height >= image.width ? args.$2 : null,
+  );
+  return img.encodeJpg(image, quality: 90);
+}
+
 /// Image processing service for document enhancement filters
 class ImageProcessingService {
   static const platform = MethodChannel('com.example.coba_aplikasi_flutter/image_processing');
-  
-
 
   /// Apply B&W (threshold) filter via Native Kotlin
   Future<String> applyBlackAndWhite(String imagePath) async {
@@ -96,9 +136,8 @@ class ImageProcessingService {
       debugPrint("Flutter: Memulai Native Scanner...");
       final List<dynamic>? results =
           await platform.invokeMethod('scanDocument');
-      
-      if (results != null) {
 
+      if (results != null) {
         return results.cast<String>();
       }
       return [];
@@ -108,31 +147,12 @@ class ImageProcessingService {
     }
   }
 
-
-  
   /// Rotate image by 90 degrees clockwise
   Future<String> rotateClockwise(String imagePath) async {
     final bytes = await File(imagePath).readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) throw Exception('Failed to decode image');
-
-    image = img.copyRotate(image, angle: 90);
-
-    return await _saveProcessed(imagePath, image, 'rotated');
+    final encoded = await compute(_rotateImageBytes, (bytes, 90));
+    return _writeProcessed(imagePath, encoded, 'rotated');
   }
-
-  /// Rotate image by 90 degrees counter-clockwise
-  Future<String> rotateCounterClockwise(String imagePath) async {
-    final bytes = await File(imagePath).readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) throw Exception('Failed to decode image');
-
-    image = img.copyRotate(image, angle: -90);
-
-    return await _saveProcessed(imagePath, image, 'rotated');
-  }
-
-
 
   /// Crop image to given rectangle
   Future<String> cropImage(
@@ -143,15 +163,9 @@ class ImageProcessingService {
     required int height,
   }) async {
     final bytes = await File(imagePath).readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) throw Exception('Failed to decode image');
-
-    image = img.copyCrop(image, x: x, y: y, width: width, height: height);
-
-    return await _saveProcessed(imagePath, image, 'cropped');
+    final encoded = await compute(_cropImageBytes, (bytes, x, y, width, height));
+    return _writeProcessed(imagePath, encoded, 'cropped');
   }
-
-
 
   /// Downscale + recompress an image for lighter PDF/image output.
   /// Only resizes down (never upscales) if the image already fits [maxDimension].
@@ -161,83 +175,26 @@ class ImageProcessingService {
     required int quality,
   }) async {
     final bytes = await File(imagePath).readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) throw Exception('Failed to decode image');
-
-    if (image.width > maxDimension || image.height > maxDimension) {
-      image = img.copyResize(
-        image,
-        width: image.width >= image.height ? maxDimension : null,
-        height: image.height > image.width ? maxDimension : null,
-      );
-    }
-
-    return await _saveProcessed(imagePath, image, 'compressed', quality: quality);
+    final encoded = await compute(_compressImageBytes, (bytes, maxDimension, quality));
+    return _writeProcessed(imagePath, encoded, 'compressed');
   }
 
   /// Generate a small thumbnail for document cards
   Future<String> generateThumbnail(String imagePath, {int maxSize = 300}) async {
     final bytes = await File(imagePath).readAsBytes();
-    var image = img.decodeImage(bytes);
-    if (image == null) throw Exception('Failed to decode image');
-
-    image = img.copyResize(image,
-        width: image.width > image.height ? maxSize : null,
-        height: image.height >= image.width ? maxSize : null);
-
-    return await _saveProcessed(imagePath, image, 'thumb');
+    final encoded = await compute(_thumbnailImageBytes, (bytes, maxSize));
+    return _writeProcessed(imagePath, encoded, 'thumb');
   }
 
-
-
-  /// Composite two images vertically (front on top, back on bottom)
-  Future<String> compositeVertical(String topPath, String bottomPath) async {
-    final topBytes = await File(topPath).readAsBytes();
-    final bottomBytes = await File(bottomPath).readAsBytes();
-
-    var topImg = img.decodeImage(topBytes);
-    var bottomImg = img.decodeImage(bottomBytes);
-    if (topImg == null || bottomImg == null) {
-      throw Exception('Failed to decode images');
-    }
-
-    // Resize to same width
-    final targetWidth = topImg.width > bottomImg.width ? topImg.width : bottomImg.width;
-    topImg = img.copyResize(topImg, width: targetWidth);
-    bottomImg = img.copyResize(bottomImg, width: targetWidth);
-
-    // Create composite canvas
-    final composite = img.Image(
-      width: targetWidth,
-      height: topImg.height + bottomImg.height + 20, // 20px gap
-    );
-
-    // Fill with white background
-    img.fill(composite, color: img.ColorRgb8(255, 255, 255));
-
-    // Draw top
-    img.compositeImage(composite, topImg, dstX: 0, dstY: 0);
-
-    // Draw bottom
-    img.compositeImage(composite, bottomImg, dstX: 0, dstY: topImg.height + 20);
-
-    return await _saveProcessed(topPath, composite, 'id_composite');
-  }
-
-
-
-  /// Save a processed image alongside the original
-  Future<String> _saveProcessed(
-      String originalPath, img.Image image, String suffix,
-      {int quality = 90}) async {
+  /// Write already-encoded JPEG bytes alongside the original file
+  Future<String> _writeProcessed(
+      String originalPath, Uint8List encodedBytes, String suffix) async {
     final dir = File(originalPath).parent.path;
     final baseName =
         originalPath.split(Platform.pathSeparator).last.split('.').first;
     final outputPath = '$dir${Platform.pathSeparator}${baseName}_$suffix.jpg';
 
-    final Uint8List encoded = img.encodeJpg(image, quality: quality);
-    await File(outputPath).writeAsBytes(encoded);
-
+    await File(outputPath).writeAsBytes(encodedBytes);
     return outputPath;
   }
 }

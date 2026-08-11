@@ -446,8 +446,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
                 decoration: BoxDecoration(
                   color: theme.brightness == Brightness.dark
                       ? AppColors.surfaceDark
-                      : AppColors.backgroundLight,
+                      : AppColors.surfaceLight,
                   borderRadius: BorderRadius.circular(AppRadius.sm),
+                  border: Border.all(
+                    color: theme.brightness == Brightness.dark
+                        ? AppColors.dividerDark
+                        : AppColors.dividerLight,
+                  ),
                 ),
                 child: TabBar(
                   controller: _tabController,

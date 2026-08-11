@@ -1,50 +1,50 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-/// DocScanner Color Palette — "Orely Warm Coastal"
-/// Based on: #F4B166 Sand, #FF7143 Orange, #16ACC0 Teal, #5981F0 Blue, #203060 Navy
+/// DocScanner Color Palette — "Ink & Clay"
+/// Based on: #2B2622 Ink, #83725F Taupe, #5C7860 Sage, #D9A441 Ochre, #C1502E Clay
 class AppColors {
   AppColors._();
 
-  // Primary — Deep Navy
-  static const Color primary = Color(0xFF203060);       // Navy / Mare
-  static const Color primaryLight = Color(0xFF5981F0);   // Blue / Night
-  static const Color primaryDark = Color(0xFF152040);    // Darker Navy
+  // Primary — Warm Ink
+  static const Color primary = Color(0xFF2B2622);       // Ink (near-black, warm)
+  static const Color primaryLight = Color(0xFF83725F);  // Warm Taupe (dark-mode primary)
+  static const Color primaryDark = Color(0xFF1D1A16);   // Darker Ink
 
-  // Secondary / Accent — Teal
-  static const Color secondary = Color(0xFF16ACC0);      // Teal / Land
-  static const Color secondaryLight = Color(0xFF4DCBD8); // Light Teal
-  static const Color secondaryDark = Color(0xFF0E8A9B);  // Dark Teal
+  // Secondary / Accent — Sage
+  static const Color secondary = Color(0xFF5C7860);      // Sage / Moss
+  static const Color secondaryLight = Color(0xFF8FAE93); // Light Sage
+  static const Color secondaryDark = Color(0xFF3E5443);  // Dark Sage
 
   // Warm Accents
-  static const Color accent1 = Color(0xFFF4B166);        // Sand / Yellow
-  static const Color accent2 = Color(0xFFFF7143);        // Orange / Juice
+  static const Color accent1 = Color(0xFFD9A441);        // Ochre / Sand
+  static const Color accent2 = Color(0xFFC1502E);        // Clay / Terracotta
 
   // Neutrals — Light Mode
-  static const Color backgroundLight = Color(0xFFF5F7FA);
+  static const Color backgroundLight = Color(0xFFF7F5F2);
   static const Color surfaceLight = Color(0xFFFFFFFF);
   static const Color cardLight = Color(0xFFFFFFFF);
-  static const Color textPrimaryLight = Color(0xFF1A1F36);
-  static const Color textSecondaryLight = Color(0xFF6B7A99);
-  static const Color dividerLight = Color(0xFFE2E8F0);
+  static const Color textPrimaryLight = Color(0xFF221E1A);
+  static const Color textSecondaryLight = Color(0xFF77695A);
+  static const Color dividerLight = Color(0xFFE4DED4);
 
   // Neutrals — Dark Mode
-  static const Color backgroundDark = Color(0xFF0F1729);
-  static const Color surfaceDark = Color(0xFF1A2744);
-  static const Color cardDark = Color(0xFF1A2744);
-  static const Color textPrimaryDark = Color(0xFFF0F4F8);
-  static const Color textSecondaryDark = Color(0xFF8899B4);
-  static const Color dividerDark = Color(0xFF2A3C5C);
+  static const Color backgroundDark = Color(0xFF16140F);
+  static const Color surfaceDark = Color(0xFF211E19);
+  static const Color cardDark = Color(0xFF211E19);
+  static const Color textPrimaryDark = Color(0xFFF2ECE3);
+  static const Color textSecondaryDark = Color(0xFFA99C8C);
+  static const Color dividerDark = Color(0xFF362F27);
 
   // Functional
-  static const Color error = Color(0xFFFF4757);
-  static const Color warning = Color(0xFFF4B166);       // Sand
-  static const Color success = Color(0xFF16ACC0);        // Teal
-  static const Color info = Color(0xFF5981F0);           // Blue
+  static const Color error = Color(0xFFB33951);
+  static const Color warning = Color(0xFFD9A441);        // Ochre
+  static const Color success = Color(0xFF5C7860);        // Sage
+  static const Color info = Color(0xFF83725F);           // Taupe
 
   // Scanner specific
-  static const Color edgeOverlay = Color(0xFF16ACC0);     // Teal scan line
-  static const Color shutterButton = Color(0xFFFF7143);   // Orange shutter
+  static const Color edgeOverlay = Color(0xFF5C7860);     // Sage scan line
+  static const Color shutterButton = Color(0xFFC1502E);   // Clay shutter
   static const Color cameraOverlay = Color(0x80000000);
 }
 
@@ -234,11 +234,15 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: AppColors.backgroundLight,
+        fillColor: AppColors.surfaceLight,
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         border: OutlineInputBorder(
           borderRadius: AppRadius.cardRadius,
-          borderSide: BorderSide.none,
+          borderSide: const BorderSide(color: AppColors.dividerLight),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: AppRadius.cardRadius,
+          borderSide: const BorderSide(color: AppColors.dividerLight),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: AppRadius.cardRadius,
@@ -397,11 +401,15 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: AppColors.backgroundDark,
+        fillColor: AppColors.surfaceDark,
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         border: OutlineInputBorder(
           borderRadius: AppRadius.cardRadius,
-          borderSide: BorderSide.none,
+          borderSide: const BorderSide(color: AppColors.dividerDark),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: AppRadius.cardRadius,
+          borderSide: const BorderSide(color: AppColors.dividerDark),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: AppRadius.cardRadius,

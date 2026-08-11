@@ -2,12 +2,29 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'package:permission_handler/permission_handler.dart';
 import '../models/scan_document.dart';
 
 /// Manages document storage, folders, and file operations
 class FileService {
   static const String _docsDir = 'DocScanner';
   static const String _metaFile = 'documents.json';
+
+  /// Requests access to the public Download folder right before a PDF/image
+  /// export actually needs to write there — instead of prompting for it (and
+  /// launching the "All files access" Settings screen) on every app launch,
+  /// which used to delay and interrupt the splash animation. The core
+  /// scan/edit/save-as-group flow never calls this: it only ever writes into
+  /// the app's own sandboxed storage, which needs no permission at all.
+  Future<bool> ensurePublicStorageAccess() async {
+    if (!Platform.isAndroid) return true;
+    await Permission.storage.request();
+    if (await Permission.manageExternalStorage.isDenied) {
+      final status = await Permission.manageExternalStorage.request();
+      return status.isGranted;
+    }
+    return true;
+  }
 
   /// Get the app's document storage directory
   Future<Directory> get _storageDir async {

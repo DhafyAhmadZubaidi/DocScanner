@@ -198,6 +198,7 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
               targetSizeMb: settings.targetSizeMb,
               showPageNumbers: settings.showPageNumbers,
               watermarkText: result.watermarkText,
+              makeSearchable: result.makeSearchable,
             )
           : await PdfService().generatePdf(
               imagePaths: paths,
@@ -206,6 +207,7 @@ class _ImageGalleryScreenState extends State<ImageGalleryScreen> {
               level: settings.compressionLevel,
               showPageNumbers: settings.showPageNumbers,
               watermarkText: result.watermarkText,
+              makeSearchable: result.makeSearchable,
             );
       final size = await File(pdfPath).length();
 

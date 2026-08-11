@@ -155,6 +155,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   decoration: BoxDecoration(
                     color: theme.cardTheme.color,
                     borderRadius: AppRadius.cardRadius,
+                    border: Border.all(
+                      color: theme.brightness == Brightness.dark
+                          ? AppColors.dividerDark
+                          : AppColors.dividerLight,
+                    ),
                   ),
                   child: Column(
                     children: [
@@ -193,6 +198,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   decoration: BoxDecoration(
                     color: theme.cardTheme.color,
                     borderRadius: AppRadius.cardRadius,
+                    border: Border.all(
+                      color: theme.brightness == Brightness.dark
+                          ? AppColors.dividerDark
+                          : AppColors.dividerLight,
+                    ),
                   ),
                   child: Column(
                     children: [
@@ -231,6 +241,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   decoration: BoxDecoration(
                     color: theme.cardTheme.color,
                     borderRadius: AppRadius.cardRadius,
+                    border: Border.all(
+                      color: theme.brightness == Brightness.dark
+                          ? AppColors.dividerDark
+                          : AppColors.dividerLight,
+                    ),
                   ),
                   child: ListTile(
                     contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -270,8 +285,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             decoration: BoxDecoration(
               borderRadius: AppRadius.cardRadius,
               border: Border.all(
-                color: isSelected ? AppColors.primary : Colors.transparent,
-                width: 2,
+                color: isSelected
+                    ? AppColors.primary
+                    : (theme.brightness == Brightness.dark
+                        ? AppColors.dividerDark
+                        : AppColors.dividerLight),
+                width: isSelected ? 2 : 1,
               ),
             ),
             child: Row(

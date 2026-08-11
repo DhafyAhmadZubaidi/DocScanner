@@ -14,7 +14,7 @@ DocScanner: scanner dokumen Android (ML Kit) dengan editor (filter, crop, rotate
 
 ## Brand Personality
 
-Rapi, hangat, sigap. Utility yang terasa dirawat — bukan clone CamScanner yang penuh iklan, bukan juga tool dingin tanpa karakter. Warna coastal (navy/teal/sand/orange) memberi kehangatan; strukturnya tetap tenang dan fungsional.
+Rapi, hangat, sigap. Utility yang terasa dirawat — bukan clone CamScanner yang penuh iklan, bukan juga tool dingin tanpa karakter. Warna ink & clay (ink hangat/sage/ochre/terracotta) memberi kehangatan; strukturnya tetap tenang dan fungsional.
 
 ## Anti-references
 

@@ -11,10 +11,8 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
 
-  # Camera & Image
-  camera: ^0.10.5+9
+  # Image
   image: ^4.1.3
-  image_picker: ^1.0.7
 
   # PDF
   pdf: ^3.10.7
@@ -31,6 +29,9 @@ dependencies:
 
   # Signature
   signature: ^5.4.1
+
+  # OCR (on-device, offline after first model download via Play Services)
+  google_mlkit_text_recognition: ^0.16.0
 
   # UI & State
   uuid: ^4.3.3
@@ -50,5 +51,5 @@ flutter_launcher_icons:
   android: true
   ios: false
   image_path: "assets/icon/app_icon.png"
-  adaptive_icon_background: "#203060"
+  adaptive_icon_background: "#2B2622"
   adaptive_icon_foreground: "assets/icon/app_icon_foreground.png"

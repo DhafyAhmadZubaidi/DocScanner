@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 import '../../config/app_theme.dart';
@@ -8,6 +9,7 @@ import '../../models/scan_document.dart';
 import '../../models/scan_page.dart';
 import '../../services/file_service.dart';
 import '../../services/image_processing_service.dart';
+import '../../services/ocr_service.dart';
 import '../../services/pdf_service.dart';
 import '../../services/settings_service.dart';
 import '../../models/app_settings.dart';
@@ -52,6 +54,7 @@ class _EditorScreenState extends State<EditorScreen> {
   final ImageProcessingService _imageService = ImageProcessingService();
   final PdfService _pdfService = PdfService();
   final FileService _fileService = FileService();
+  final OcrService _ocrService = OcrService();
   final SettingsService _settingsService = SettingsService();
   AppSettings _settings = const AppSettings();
 
@@ -319,6 +322,14 @@ class _EditorScreenState extends State<EditorScreen> {
                   _enterSelectMode(index);
                 },
               ),
+              ListTile(
+                leading: const Icon(Icons.text_fields_rounded, color: AppColors.secondary),
+                title: const Text('Ekstrak Teks', style: TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _extractText(index);
+                },
+              ),
               if (widget.documentId != null)
                 ListTile(
                   leading: const Icon(Icons.swap_horiz_rounded, color: AppColors.primaryLight),
@@ -349,6 +360,66 @@ class _EditorScreenState extends State<EditorScreen> {
         ),
       ),
     );
+  }
+
+  /// Runs on-device OCR on the page at [index] and shows the recognized
+  /// text in a copyable dialog. Never blocks the editor if recognition
+  /// fails or finds nothing — just reports it.
+  Future<void> _extractText(int index) async {
+    setState(() => _isProcessing = true);
+    try {
+      final result = await _ocrService.recognizeText(_currentPaths[index]);
+      if (!mounted) return;
+      setState(() => _isProcessing = false);
+
+      if (result.fullText.trim().isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Tidak ada teks terdeteksi di halaman ini')),
+        );
+        return;
+      }
+
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
+          title: const Text('Teks Terdeteksi'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: SelectableText(result.fullText),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Tutup'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: result.fullText));
+                Navigator.pop(ctx);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Teks disalin ke clipboard')),
+                );
+              },
+              child: const Text('Salin'),
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      debugPrint('OCR error: $e');
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Gagal mengekstrak teks: $e'),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _sharePage(int index) async {
@@ -621,9 +692,6 @@ class _EditorScreenState extends State<EditorScreen> {
         startIndex = existingDoc.pages.length;
       }
 
-      final publicPhotoDir = Directory('/storage/emulated/0/Download/DocScanner/Foto');
-      if (!await publicPhotoDir.exists()) await publicPhotoDir.create(recursive: true);
-
       // Save each page (compressed so the document folder stays light)
       final pages = <ScanPage>[];
       for (int i = 0; i < paths.length; i++) {
@@ -714,6 +782,7 @@ class _EditorScreenState extends State<EditorScreen> {
               targetSizeMb: _settings.targetSizeMb,
               showPageNumbers: _settings.showPageNumbers,
               watermarkText: result.watermarkText,
+              makeSearchable: result.makeSearchable,
             )
           : await _pdfService.generatePdf(
               imagePaths: paths,
@@ -722,6 +791,7 @@ class _EditorScreenState extends State<EditorScreen> {
               level: _settings.compressionLevel,
               showPageNumbers: _settings.showPageNumbers,
               watermarkText: result.watermarkText,
+              makeSearchable: result.makeSearchable,
             );
       final pdfSize = await File(pdfPath).length();
 
@@ -856,6 +926,7 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() => _isProcessing = true);
 
     try {
+      await _fileService.ensurePublicStorageAccess();
       final photoDir = Directory('/storage/emulated/0/Download/DocScanner/Foto');
       if (!await photoDir.exists()) await photoDir.create(recursive: true);
 
@@ -910,6 +981,46 @@ class _EditorScreenState extends State<EditorScreen> {
         _pageIds!.insert(newIndex, id);
       }
     });
+    if (widget.documentId != null) _persistPageOrder();
+  }
+
+  /// Writes the current page order back into documents.json when editing an
+  /// already-saved document, so reordering persists the same way deletions
+  /// and cross-group moves already do — otherwise the new order only lives
+  /// in local state and reverts the next time the document is opened.
+  ///
+  /// Also regenerates the group's cover thumbnail when the reorder puts a
+  /// different page at position 1, since [ScanDocument.thumbnailPath] is
+  /// otherwise sticky (set once, never refreshed) and would keep showing
+  /// whatever page used to be first.
+  Future<void> _persistPageOrder() async {
+    if (_pageIds == null) return;
+    final documents = await _fileService.loadDocuments();
+    final docIndex = documents.indexWhere((d) => d.id == widget.documentId);
+    if (docIndex == -1) return;
+
+    final doc = documents[docIndex];
+    final previousFirstPageId = doc.pages.firstOrNull?.id;
+    final pageById = {for (final page in doc.pages) page.id: page};
+    doc.pages
+      ..clear()
+      ..addAll(_pageIds!.map((id) => pageById[id]!));
+    doc.updatedAt = DateTime.now();
+
+    final newFirstPage = doc.pages.firstOrNull;
+    if (newFirstPage != null && newFirstPage.id != previousFirstPageId) {
+      final oldThumbnail = doc.thumbnailPath;
+      doc.thumbnailPath =
+          await _imageService.generateThumbnail(newFirstPage.displayPath);
+      if (oldThumbnail != null) {
+        try {
+          final oldFile = File(oldThumbnail);
+          if (await oldFile.exists()) await oldFile.delete();
+        } catch (_) {}
+      }
+    }
+
+    await _fileService.saveDocuments(documents);
   }
 
   void _onGridTap(int index) {
@@ -1179,6 +1290,11 @@ class _EditorScreenState extends State<EditorScreen> {
                         });
                       }
                     },
+                  ),
+                  _ToolButton(
+                    icon: Icons.text_fields_rounded,
+                    label: 'Ekstrak Teks',
+                    onTap: () => _extractText(_currentPageIndex),
                   ),
                 ],
               ),

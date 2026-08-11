@@ -4,24 +4,24 @@ Sistem visual DocScanner. Sumber kebenaran token: `lib/config/app_theme.dart`.
 
 ## Theme
 
-Light & dark (mengikuti sistem). Palet "Orely Warm Coastal".
+Light & dark (mengikuti sistem). Palet "Ink & Clay".
 
 ## Colors
 
 | Role | Token | Hex |
 |---|---|---|
-| Primary | `AppColors.primary` | `#203060` (navy) |
-| Primary light (dark-mode primary) | `AppColors.primaryLight` | `#5981F0` |
-| Secondary / share / success | `AppColors.secondary` | `#16ACC0` (teal) |
-| Accent aksi utama (FAB, scan) | `AppColors.accent2` | `#FF7143` (orange) |
-| Accent hangat / warning | `AppColors.accent1` | `#F4B166` (sand) |
-| Error / destruktif | `AppColors.error` | `#FF4757` |
-| BG light / dark | | `#F5F7FA` / `#0F1729` |
-| Surface light / dark | | `#FFFFFF` / `#1A2744` |
-| Teks primer light / dark | | `#1A1F36` / `#F0F4F8` |
-| Teks sekunder light / dark | | `#6B7A99` / `#8899B4` |
+| Primary | `AppColors.primary` | `#2B2622` (ink, nyaris hitam-hangat) |
+| Primary light (dark-mode primary) | `AppColors.primaryLight` | `#83725F` (taupe) |
+| Secondary / share / success | `AppColors.secondary` | `#5C7860` (sage/moss) |
+| Accent aksi utama (FAB, scan) | `AppColors.accent2` | `#C1502E` (clay/terracotta) |
+| Accent hangat / warning | `AppColors.accent1` | `#D9A441` (ochre) |
+| Error / destruktif | `AppColors.error` | `#B33951` |
+| BG light / dark | | `#F7F5F2` / `#16140F` |
+| Surface light / dark | | `#FFFFFF` / `#211E19` |
+| Teks primer light / dark | | `#221E1A` / `#F2ECE3` |
+| Teks sekunder light / dark | | `#77695A` / `#A99C8C` |
 
-Strategi: **restrained** — permukaan netral, aksen hanya untuk aksi & status. Splash & branding memakai navy sebagai surface (committed moment).
+Strategi: **restrained** — permukaan netral, aksen hanya untuk aksi & status. Splash & branding memakai ink sebagai surface (committed moment). Diganti dari palet navy/teal/orange sebelumnya karena kombinasi itu terlalu umum dipakai template — ink+clay+sage menjaga karakter hangat/rapi tanpa jatuh ke kombinasi generik.
 
 ## Typography
 
@@ -36,7 +36,7 @@ Satu keluarga: **Nunito** (google_fonts), w400–w800. Skala tetap (bukan fluid)
 ## Logo
 
 `lib/widgets/app_logo.dart` — mark geometris flat (CustomPainter, tanpa asset gambar):
-tile navy rounded-square, empat bracket sudut scan putih, lembar dokumen putih dengan lipatan sudut sand, bar scan teal. Tanpa gradasi/glow. Wordmark: "DocScanner" Nunito w800.
+tile ink rounded-square, empat bracket sudut scan putih, lembar dokumen putih dengan lipatan sudut ochre, bar scan sage. Tanpa gradasi/glow. Wordmark: "DocScanner" Nunito w800.
 Icon launcher digenerate dari painter yang sama via `test/tools/render_app_icon_test.dart` → `assets/icon/*.png` → `flutter_launcher_icons`.
 
 ## Motion

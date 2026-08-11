@@ -52,9 +52,14 @@ class DocCard extends StatelessWidget {
       child: Container(
         decoration: BoxDecoration(
           color: theme.cardTheme.color,
-          border: isSelected
-              ? Border.all(color: AppColors.accent2, width: 2)
-              : null,
+          border: Border.all(
+            color: isSelected
+                ? AppColors.accent2
+                : (theme.brightness == Brightness.dark
+                    ? AppColors.dividerDark
+                    : AppColors.dividerLight),
+            width: isSelected ? 2 : 1,
+          ),
           borderRadius: AppRadius.cardRadius,
           boxShadow: [
             BoxShadow(
@@ -169,9 +174,14 @@ class DocCard extends StatelessWidget {
         height: 80,
         decoration: BoxDecoration(
           color: theme.cardTheme.color,
-          border: isSelected
-              ? Border.all(color: AppColors.accent2, width: 2)
-              : null,
+          border: Border.all(
+            color: isSelected
+                ? AppColors.accent2
+                : (theme.brightness == Brightness.dark
+                    ? AppColors.dividerDark
+                    : AppColors.dividerLight),
+            width: isSelected ? 2 : 1,
+          ),
           borderRadius: AppRadius.cardRadius,
           boxShadow: [
             BoxShadow(
@@ -254,6 +264,7 @@ class DocCard extends StatelessWidget {
         fit: BoxFit.cover,
         width: double.infinity,
         height: double.infinity,
+        cacheWidth: 300,
       );
     }
 

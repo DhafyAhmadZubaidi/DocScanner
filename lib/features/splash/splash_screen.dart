@@ -153,7 +153,7 @@ class _SplashScreenState extends State<SplashScreen>
                             'Pindai, rapikan, bagikan.',
                             style: TextStyle(
                               fontSize: 14,
-                              color: Color(0xFFB9C6E8),
+                              color: Color(0xFFC9B8A0),
                               letterSpacing: 0.2,
                             ),
                           ),

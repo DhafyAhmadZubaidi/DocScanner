@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -6,16 +7,24 @@ import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:printing/printing.dart';
 import '../models/compression_level.dart';
+import 'file_service.dart';
 import 'image_processing_service.dart';
+import 'ocr_service.dart';
 
 /// PDF generation service — combines multiple scanned pages into a single PDF
 class PdfService {
   final ImageProcessingService _imageService = ImageProcessingService();
+  final FileService _fileService = FileService();
+  final OcrService _ocrService = OcrService();
 
   /// Generate a PDF from multiple image paths.
   /// Each image is downscaled/recompressed per [level] before being embedded
   /// so the resulting PDF is light enough to share/upload without a manual
   /// compression step.
+  ///
+  /// Set [makeSearchable] to run on-device OCR per page and embed an
+  /// invisible text layer over the image, so PDF viewers can search/select
+  /// the text — the visible page still looks exactly like the scanned photo.
   ///
   /// Returns the path to the generated PDF file
   Future<String> generatePdf({
@@ -25,6 +34,7 @@ class PdfService {
     CompressionLevel level = CompressionLevel.medium,
     bool showPageNumbers = false,
     String? watermarkText,
+    bool makeSearchable = false,
   }) async {
     return _generatePdfInternal(
       imagePaths: imagePaths,
@@ -34,6 +44,7 @@ class PdfService {
       quality: level.quality,
       showPageNumbers: showPageNumbers,
       watermarkText: watermarkText,
+      makeSearchable: makeSearchable,
     );
   }
 
@@ -47,6 +58,7 @@ class PdfService {
     String? outputDir,
     bool showPageNumbers = false,
     String? watermarkText,
+    bool makeSearchable = false,
   }) async {
     final targetBytes = (targetSizeMb * 1024 * 1024).round();
     int maxDimension = CompressionLevel.large.maxDimension;
@@ -60,6 +72,7 @@ class PdfService {
       quality: quality,
       showPageNumbers: showPageNumbers,
       watermarkText: watermarkText,
+      makeSearchable: makeSearchable,
     );
     int size = await File(path).length();
 
@@ -77,6 +90,7 @@ class PdfService {
         quality: quality,
         showPageNumbers: showPageNumbers,
         watermarkText: watermarkText,
+        makeSearchable: makeSearchable,
       );
       size = await File(path).length();
     }
@@ -92,6 +106,7 @@ class PdfService {
     String? outputDir,
     bool showPageNumbers = false,
     String? watermarkText,
+    bool makeSearchable = false,
   }) async {
     final pdf = pw.Document(
       author: 'DocScanner',
@@ -108,6 +123,17 @@ class PdfService {
       final imageBytes = await File(compressedPath).readAsBytes();
       final image = pw.MemoryImage(imageBytes);
 
+      // OCR runs before pdf.addPage since its build callback is synchronous.
+      // A page still exports normally (just not searchable) if OCR fails —
+      // never let it block the export.
+      List<pw.Widget> textLayer = const [];
+      if (makeSearchable) {
+        try {
+          final ocrResult = await _ocrService.recognizeText(compressedPath);
+          textLayer = _buildInvisibleTextLayer(ocrResult, PdfPageFormat.a4);
+        } catch (_) {}
+      }
+
       pdf.addPage(
         pw.Page(
           pageFormat: PdfPageFormat.a4,
@@ -123,6 +149,7 @@ class PdfService {
                     height: PdfPageFormat.a4.height,
                   ),
                 ),
+                ...textLayer,
                 if (watermarkText != null && watermarkText.isNotEmpty)
                   pw.Center(
                     child: pw.Transform.rotate(
@@ -167,6 +194,8 @@ class PdfService {
     }
 
     // Save the PDF — prefer external Downloads so user can find it easily
+    await _fileService.ensurePublicStorageAccess();
+
     String dir;
     if (outputDir != null) {
       dir = outputDir;
@@ -187,6 +216,44 @@ class PdfService {
     await file.writeAsBytes(pdfBytes);
 
     return filePath;
+  }
+
+  /// Places each recognized line as invisible (alpha-0), selectable text at
+  /// its scaled position, matching how the source image is letterboxed by
+  /// `BoxFit.contain` onto the A4 page — so text selection roughly lines up
+  /// with what's visually on the page.
+  List<pw.Widget> _buildInvisibleTextLayer(OcrResult ocr, PdfPageFormat format) {
+    if (ocr.imageWidth == 0 || ocr.imageHeight == 0 || ocr.lines.isEmpty) {
+      return const [];
+    }
+
+    final scale = math.min(
+      format.width / ocr.imageWidth,
+      format.height / ocr.imageHeight,
+    );
+    final renderedWidth = ocr.imageWidth * scale;
+    final renderedHeight = ocr.imageHeight * scale;
+    final offsetX = (format.width - renderedWidth) / 2;
+    final offsetY = (format.height - renderedHeight) / 2;
+
+    return [
+      for (final line in ocr.lines)
+        pw.Positioned(
+          left: offsetX + line.left * scale,
+          top: offsetY + line.top * scale,
+          child: pw.SizedBox(
+            width: line.width * scale,
+            height: line.height * scale,
+            child: pw.Text(
+              line.text,
+              style: pw.TextStyle(
+                fontSize: line.height * scale * 0.8,
+                color: const PdfColor(0, 0, 0, 0),
+              ),
+            ),
+          ),
+        ),
+    ];
   }
 
   /// Generate a PDF from a single image (quick save)

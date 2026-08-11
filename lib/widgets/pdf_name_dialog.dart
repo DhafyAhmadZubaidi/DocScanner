@@ -1,19 +1,26 @@
 import 'package:flutter/material.dart';
 import '../config/app_theme.dart';
 
-/// Hasil dialog nama PDF: nama file dan watermark untuk PDF ini saja
-/// (null berarti PDF ini dibuat tanpa watermark).
+/// Hasil dialog nama PDF: nama file, watermark, dan opsi searchable (OCR)
+/// untuk PDF ini saja (watermark null berarti PDF ini dibuat tanpa watermark).
 class PdfNameResult {
   final String name;
   final String? watermarkText;
+  final bool makeSearchable;
 
-  const PdfNameResult({required this.name, this.watermarkText});
+  const PdfNameResult({
+    required this.name,
+    this.watermarkText,
+    this.makeSearchable = false,
+  });
 }
 
 /// Dialog "Nama PDF" dipakai di semua alur export (Editor, Gabung Gambar).
 /// Selain nama file, tampilkan juga field watermark yang diprefill dari
 /// default di Pengaturan — bisa dipakai apa adanya, diubah, atau dikosongkan
-/// khusus untuk PDF ini tanpa mengubah default di Pengaturan.
+/// khusus untuk PDF ini tanpa mengubah default di Pengaturan. Juga ada opsi
+/// "PDF bisa dicari" yang menjalankan OCR on-device per halaman dan
+/// menempelkan lapisan teks tak terlihat di atas gambar.
 Future<PdfNameResult?> showPdfNameDialog(
   BuildContext context, {
   required String defaultName,
@@ -22,6 +29,7 @@ Future<PdfNameResult?> showPdfNameDialog(
   final nameController = TextEditingController(text: defaultName);
   final watermarkController =
       TextEditingController(text: defaultWatermarkText ?? '');
+  final makeSearchableNotifier = ValueNotifier<bool>(false);
 
   return showDialog<PdfNameResult>(
     context: context,
@@ -56,6 +64,22 @@ Future<PdfNameResult?> showPdfNameDialog(
               style: TextStyle(fontSize: 12, color: AppColors.textSecondaryLight),
             ),
           ),
+          const SizedBox(height: AppSpacing.sm),
+          ValueListenableBuilder<bool>(
+            valueListenable: makeSearchableNotifier,
+            builder: (context, value, _) => CheckboxListTile(
+              value: value,
+              onChanged: (v) => makeSearchableNotifier.value = v ?? false,
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              activeColor: AppColors.primary,
+              title: const Text('PDF bisa dicari (OCR)'),
+              subtitle: const Text(
+                'Teks di tiap halaman bisa dicari/disalin. Proses export jadi sedikit lebih lama.',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
         ],
       ),
       actions: [
@@ -73,6 +97,7 @@ Future<PdfNameResult?> showPdfNameDialog(
               PdfNameResult(
                 name: name,
                 watermarkText: watermark.isEmpty ? null : watermark,
+                makeSearchable: makeSearchableNotifier.value,
               ),
             );
           },

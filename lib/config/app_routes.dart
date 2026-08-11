@@ -1,10 +1,7 @@
 import 'package:flutter/material.dart';
 import '../features/home/home_screen.dart';
-import '../features/camera/camera_screen.dart';
 import '../features/crop/crop_screen.dart';
 import '../features/editor/editor_screen.dart';
-import '../features/preview/preview_screen.dart';
-import '../features/id_card/id_card_screen.dart';
 import '../features/signature/signature_screen.dart';
 import '../features/signature/signature_gallery_screen.dart';
 import '../features/signature/signature_overlay_screen.dart';
@@ -17,11 +14,8 @@ class AppRoutes {
 
   static const String splash = '/splash';
   static const String home = '/';
-  static const String camera = '/camera';
   static const String crop = '/crop';
   static const String editor = '/editor';
-  static const String preview = '/preview';
-  static const String idCard = '/id-card';
   static const String signature = '/signature';
   static const String signatureGallery = '/signature-gallery';
   static const String signatureOverlay = '/signature-overlay';
@@ -42,10 +36,6 @@ class AppRoutes {
       case home:
         return _buildRoute(const HomeScreen(), settings);
 
-      case camera:
-        final mode = settings.arguments as String? ?? 'document';
-        return _buildRoute(CameraScreen(mode: mode), settings);
-
       case crop:
         final imagePath = settings.arguments as String;
         return _buildRoute(CropScreen(imagePath: imagePath), settings);
@@ -61,19 +51,6 @@ class AppRoutes {
           ),
           settings,
         );
-
-      case preview:
-        final args = settings.arguments as Map<String, dynamic>;
-        return _buildRoute(
-          PreviewScreen(
-            imagePaths: args['imagePaths'] as List<String>,
-            documentName: args['documentName'] as String? ?? 'Untitled',
-          ),
-          settings,
-        );
-
-      case idCard:
-        return _buildRoute(const IdCardScreen(), settings);
 
       case signature:
         final pdfPath = settings.arguments as String?;
