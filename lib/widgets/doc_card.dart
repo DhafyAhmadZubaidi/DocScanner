@@ -1,359 +1,647 @@
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:share_plus/share_plus.dart';
-import '../../config/app_theme.dart';
-import '../../models/scan_document.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-/// Document card widget for home screen grid/list view
+import '../config/app_theme.dart';
+import '../models/scan_document.dart';
+
+/// Document Library Card supporting both GridCard (`isGridView: true`) and ListRow (`isGridView: false`).
+/// Wrapped in RepaintBoundary with zero disk syscalls during layout/paint for locked 120Hz scrolling,
+/// plus drop-target highlight ring for Drag-and-Drop page grouping on HomeScreen.
 class DocCard extends StatelessWidget {
   final ScanDocument document;
-  final VoidCallback? onTap;
-  final VoidCallback? onDelete;
-  final VoidCallback? onRename;
-  final bool isListMode;
+  final bool isGridView;
   final bool isSelectMode;
   final bool isSelected;
-  final ValueChanged<ScanDocument>? onSelect;
+  final bool isDropTargetHighlighted;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final VoidCallback onMoreTap;
 
   const DocCard({
     super.key,
     required this.document,
-    this.onTap,
-    this.onDelete,
-    this.onRename,
-    this.isListMode = false,
+    this.isGridView = true,
     this.isSelectMode = false,
     this.isSelected = false,
-    this.onSelect,
+    this.isDropTargetHighlighted = false,
+    required this.onTap,
+    this.onLongPress,
+    required this.onMoreTap,
   });
+
+  static String formatBytes(int bytes) {
+    if (bytes <= 0) return '0.1 MB';
+    if (bytes < 1024 * 1024) {
+      final kb = (bytes / 1024).clamp(1, 999).round();
+      return '$kb KB';
+    }
+    final mb = bytes / (1024 * 1024);
+    return '${mb.toStringAsFixed(1)} MB';
+  }
+
+  static String formatShortDate(DateTime dt) {
+    final now = DateTime.now();
+    final isToday =
+        dt.year == now.year && dt.month == now.month && dt.day == now.day;
+    if (isToday) {
+      return 'Hari ini, ${DateFormat('HH:mm').format(dt)}';
+    }
+    return DateFormat('dd MMM yyyy').format(dt);
+  }
+
+  Size _previewSheetSize({required bool compact}) {
+    final scale = compact ? 0.44 : 1.0;
+    if (document.category == DocumentCategories.idCard) {
+      return Size(116 * scale, 74 * scale);
+    }
+    if (document.category == DocumentCategories.receipt) {
+      return Size(70 * scale, 136 * scale);
+    }
+    return Size(96 * scale, 136 * scale);
+  }
 
   @override
   Widget build(BuildContext context) {
-    return isListMode ? _buildListCard(context) : _buildGridCard(context);
+    final pal = AppPalette.of(context);
+    return RepaintBoundary(
+      child: isGridView ? _buildGridCard(pal) : _buildListRow(pal),
+    );
   }
 
-  Widget _buildGridCard(BuildContext context) {
-    final theme = Theme.of(context);
+  Widget _buildGridCard(AppPalette pal) {
+    final Color borderColor = isDropTargetHighlighted
+        ? pal.sage
+        : (isSelected ? pal.accent : pal.border);
+    final double borderWidth =
+        (isDropTargetHighlighted || isSelected) ? 2.2 : 1.0;
 
-    return GestureDetector(
-      onTap: () {
-        if (isSelectMode) {
-          onSelect?.call(document);
-        } else {
-          onTap?.call();
-        }
-      },
-      onLongPress: () {
-        if (!isSelectMode) {
-          _showContextMenu(context);
-        }
-      },
-      child: Container(
-        decoration: BoxDecoration(
-          color: theme.cardTheme.color,
-          border: Border.all(
-            color: isSelected
-                ? AppColors.accent2
-                : (theme.brightness == Brightness.dark
-                    ? AppColors.dividerDark
-                    : AppColors.dividerLight),
-            width: isSelected ? 2 : 1,
-          ),
-          borderRadius: AppRadius.cardRadius,
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.06),
-              blurRadius: 12,
-              offset: const Offset(0, 4),
+    final bytes = document.computeApproxBytes();
+    final metaText =
+        '${formatShortDate(document.updatedAt)} · ${formatBytes(bytes)}';
+
+    return Material(
+      color: isDropTargetHighlighted
+          ? pal.sage.withValues(alpha: 0.10)
+          : pal.surface,
+      borderRadius: BorderRadius.circular(20),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: borderColor,
+              width: borderWidth,
             ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Thumbnail
-            Expanded(
-              child: ClipRRect(
-                borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(20)),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _buildThumbnail(),
-                    if (isSelected)
-                      Container(color: AppColors.accent2.withValues(alpha: 0.15)),
-                    if (isSelectMode)
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Container(
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: pal.tray,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Stack(
+                    children: [
+                      Center(
+                        child: _buildStackedPaperPreview(
+                          compact: false,
+                          pal: pal,
+                        ),
+                      ),
                       Positioned(
                         top: 8,
-                        right: 8,
-                        child: GestureDetector(
-                          onTap: () => onSelect?.call(document),
-                          behavior: HitTestBehavior.opaque,
-                          child: _buildCheckbox(),
+                        left: 8,
+                        child: _buildCornerBadge(pal),
+                      ),
+                      if (isSelectMode)
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: _buildSelectCheck(pal),
+                        ),
+                      if (isDropTargetHighlighted)
+                        Positioned(
+                          left: 8,
+                          right: 8,
+                          bottom: 8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: pal.sage,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(
+                                  LucideIcons.folderInput,
+                                  size: 12,
+                                  color: Colors.white,
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    'Gabung ke sini',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTheme.jakarta(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 2),
+                      child: Text(
+                        document.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.jakarta(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: pal.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 36,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      tooltip: 'Opsi dokumen',
+                      onPressed: onMoreTap,
+                      icon: Icon(
+                        LucideIcons.ellipsis,
+                        size: 18,
+                        color: pal.body,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: Text(
+                  metaText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTheme.jakarta(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: pal.body,
+                    tabular: true,
+                  ),
+                ),
+              ),
+              if (_displayTags.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                _buildTagChipsRow(pal),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildListRow(AppPalette pal) {
+    final Color borderColor = isDropTargetHighlighted
+        ? pal.sage
+        : (isSelected ? pal.accent : pal.border);
+    final double borderWidth =
+        (isDropTargetHighlighted || isSelected) ? 2.2 : 1.0;
+
+    final bytes = document.computeApproxBytes();
+    final metaText =
+        '${document.pageCount} hal · ${formatShortDate(document.updatedAt)} · ${formatBytes(bytes)}';
+
+    return Material(
+      color: isDropTargetHighlighted
+          ? pal.sage.withValues(alpha: 0.10)
+          : pal.surface,
+      borderRadius: BorderRadius.circular(20),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: borderColor,
+              width: borderWidth,
+            ),
+          ),
+          child: Row(
+            children: [
+              if (isSelectMode) ...[
+                _buildSelectCheck(pal),
+                const SizedBox(width: 10),
+              ],
+              Container(
+                width: 66,
+                height: 76,
+                decoration: BoxDecoration(
+                  color: pal.tray,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Stack(
+                  children: [
+                    Center(
+                      child: _buildStackedPaperPreview(
+                        compact: true,
+                        pal: pal,
+                      ),
+                    ),
+                    if (document.hasSignature || document.hasOcr)
+                      Positioned(
+                        left: 4,
+                        top: 4,
+                        child: Container(
+                          width: 18,
+                          height: 18,
+                          decoration: BoxDecoration(
+                            color: pal.sage,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            document.hasSignature
+                                ? LucideIcons.penTool
+                                : LucideIcons.scanText,
+                            size: 10,
+                            color: Colors.white,
+                          ),
                         ),
                       ),
                   ],
                 ),
               ),
-            ),
-
-            // Info
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    document.name,
-                    style: theme.textTheme.titleMedium,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Icon(Icons.description_rounded,
-                          size: 14, color: theme.textTheme.bodyMedium?.color),
-                      const SizedBox(width: 4),
-                      Text(
-                        '${document.pageCount} hal',
-                        style: theme.textTheme.labelMedium,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      document.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.jakarta(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: pal.ink,
                       ),
-                      const SizedBox(width: 8),
-                      Text(
-                        DateFormat('dd MMM').format(document.updatedAt),
-                        style: theme.textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      isDropTargetHighlighted
+                          ? 'Lepas di sini untuk menambahkan halaman'
+                          : metaText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.jakarta(
+                        fontSize: 12,
+                        fontWeight: isDropTargetHighlighted
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: isDropTargetHighlighted
+                            ? pal.sageSoftText
+                            : pal.body,
+                        tabular: true,
                       ),
+                    ),
+                    if (_displayTags.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      _buildTagChipsRow(pal),
                     ],
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: IconButton(
+                  tooltip: 'Opsi dokumen',
+                  onPressed: onMoreTap,
+                  icon: Icon(
+                    LucideIcons.ellipsis,
+                    size: 19,
+                    color: pal.body,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildCheckbox() {
+  List<String> get _displayTags {
+    if (document.tags.isNotEmpty) {
+      return document.tags;
+    }
+    if (document.category != DocumentCategories.document &&
+        document.category != DocumentCategories.all) {
+      return [document.category];
+    }
+    return const [];
+  }
+
+  Widget _buildTagChipsRow(AppPalette pal) {
+    final all = _displayTags;
+    final visible = all.take(2).toList(growable: false);
+    final extra = all.length - visible.length;
+
+    return Row(
+      children: [
+        for (int i = 0; i < visible.length; i++) ...[
+          if (i > 0) const SizedBox(width: 4),
+          Flexible(child: _buildSmartTagPill(visible[i], pal)),
+        ],
+        if (extra > 0) ...[
+          const SizedBox(width: 4),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: pal.tray,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '+$extra',
+              style: AppTheme.jakarta(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: pal.body,
+                tabular: true,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildStackedPaperPreview({
+    required bool compact,
+    required AppPalette pal,
+  }) {
+    final sheetSize = _previewSheetSize(compact: compact);
+    final extraLayers = (document.pageCount - 1).clamp(0, 2);
+    final step = compact ? 2.5 : 4.0;
+    final thumbPath = document.displayThumbnail;
+
+    return SizedBox(
+      width: sheetSize.width + extraLayers * step * 2,
+      height: sheetSize.height + extraLayers * step * 2,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          for (int i = 0; i < extraLayers; i++)
+            Transform.translate(
+              offset: Offset(
+                step * (extraLayers - i),
+                -step * (extraLayers - i),
+              ),
+              child: Opacity(
+                opacity: (1.0 - 0.12 * (extraLayers - i)).clamp(0.5, 1.0),
+                child: Container(
+                  width: sheetSize.width,
+                  height: sheetSize.height,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(compact ? 4 : 7),
+                    border: Border.all(
+                      color: AppColors.paperStackStroke,
+                      width: 1,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Container(
+            width: sheetSize.width,
+            height: sheetSize.height,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(compact ? 5 : 8),
+              border: Border.all(
+                color: AppColors.paperStackStroke,
+                width: 1,
+              ),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x161C1917),
+                  blurRadius: 8,
+                  offset: Offset(0, 3),
+                ),
+              ],
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: document.isLocked
+                ? Container(
+                    color: pal.tray,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          LucideIcons.lock,
+                          size: compact ? 18 : 26,
+                          color: pal.accent,
+                        ),
+                        if (!compact) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Terkunci',
+                            style: AppTheme.jakarta(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: pal.body,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  )
+                : (thumbPath != null
+                    ? Image.file(
+                        File(thumbPath),
+                        fit: BoxFit.cover,
+                        cacheWidth: compact ? 140 : 280,
+                        filterQuality: FilterQuality.low,
+                      )
+                    : Center(
+                        child: Icon(
+                          LucideIcons.fileText,
+                          size: compact ? 18 : 26,
+                          color: AppColors.mute,
+                        ),
+                      )),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCornerBadge(AppPalette pal) {
+    if (document.isLocked) {
+      return Container(
+        width: 28,
+        height: 28,
+        decoration: BoxDecoration(
+          color: pal.accent,
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(
+          LucideIcons.lock,
+          size: 14,
+          color: Colors.white,
+        ),
+      );
+    }
+
+    if (document.hasSignature) {
+      return Container(
+        width: 28,
+        height: 28,
+        decoration: BoxDecoration(
+          color: pal.sage,
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(
+          LucideIcons.penTool,
+          size: 14.5,
+          color: Colors.white,
+        ),
+      );
+    }
+
+    if (document.hasOcr) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: pal.sage,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              LucideIcons.scanText,
+              size: 12.5,
+              color: Colors.white,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              'OCR',
+              style: AppTheme.jakarta(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
-      width: 24,
-      height: 24,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: isSelected ? AppColors.accent2 : Colors.black.withValues(alpha: 0.5),
+        color: pal.surface.withValues(alpha: 0.94),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: pal.border),
+      ),
+      child: Text(
+        '${document.pageCount} hal',
+        style: AppTheme.jakarta(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: pal.ink,
+          tabular: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectCheck(AppPalette pal) {
+    return Container(
+      width: 26,
+      height: 26,
+      decoration: BoxDecoration(
+        color: isSelected ? pal.accent : pal.surface.withValues(alpha: 0.92),
         shape: BoxShape.circle,
         border: Border.all(
-          color: isSelected ? AppColors.accent2 : Colors.white54,
-          width: 2,
+          color: isSelected ? pal.accent : pal.border,
+          width: 1.5,
         ),
       ),
       child: isSelected
-          ? const Icon(Icons.check_rounded, color: Colors.white, size: 16)
+          ? const Icon(LucideIcons.check, size: 14, color: Colors.white)
           : null,
     );
   }
 
-  Widget _buildListCard(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return GestureDetector(
-      onTap: () {
-        if (isSelectMode) {
-          onSelect?.call(document);
-        } else {
-          onTap?.call();
-        }
-      },
-      onLongPress: () {
-        if (!isSelectMode) {
-          _showContextMenu(context);
-        }
-      },
-      child: Container(
-        height: 80,
-        decoration: BoxDecoration(
-          color: theme.cardTheme.color,
-          border: Border.all(
-            color: isSelected
-                ? AppColors.accent2
-                : (theme.brightness == Brightness.dark
-                    ? AppColors.dividerDark
-                    : AppColors.dividerLight),
-            width: isSelected ? 2 : 1,
-          ),
-          borderRadius: AppRadius.cardRadius,
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Row(
-          children: [
-            // Thumbnail
-            ClipRRect(
-              borderRadius: const BorderRadius.horizontal(
-                  left: Radius.circular(20)),
-              child: SizedBox(
-                width: 80,
-                height: 80,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _buildThumbnail(),
-                    if (isSelected)
-                      Container(color: AppColors.accent2.withValues(alpha: 0.15)),
-                  ],
-                ),
-              ),
-            ),
-
-            // Info
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      document.name,
-                      style: theme.textTheme.titleMedium,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${document.pageCount} halaman • ${DateFormat('dd MMM yyyy').format(document.updatedAt)}',
-                      style: theme.textTheme.labelMedium,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // More menu or Checkbox
-            if (isSelectMode)
-              Padding(
-                padding: const EdgeInsets.only(right: 14),
-                child: GestureDetector(
-                  onTap: () => onSelect?.call(document),
-                  behavior: HitTestBehavior.opaque,
-                  child: _buildCheckbox(),
-                ),
-              )
-            else
-              IconButton(
-                onPressed: () => _showContextMenu(context),
-                icon: const Icon(Icons.more_vert_rounded, size: 20),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildThumbnail() {
-    final thumbPath = document.displayThumbnail;
-    if (thumbPath != null && File(thumbPath).existsSync()) {
-      return Image.file(
-        File(thumbPath),
-        fit: BoxFit.cover,
-        width: double.infinity,
-        height: double.infinity,
-        cacheWidth: 300,
-      );
-    }
-
-    // Placeholder
+  Widget _buildSmartTagPill(String label, AppPalette pal) {
     return Container(
-      color: AppColors.primary.withValues(alpha: 0.08),
-      child: const Center(
-        child: Icon(
-          Icons.description_rounded,
-          size: 40,
-          color: AppColors.primary,
-        ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: pal.amber.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
       ),
-    );
-  }
-
-  void _shareDocument() {
-    // Collect all image file paths from document pages
-    final files = <XFile>[];
-    for (final page in document.pages) {
-      final path = page.displayPath;
-      if (File(path).existsSync()) {
-        files.add(XFile(path));
-      }
-    }
-
-    if (files.isNotEmpty) {
-      SharePlus.instance.share(
-        ShareParams(
-          files: files,
-          subject: document.name,
-          text: 'Dokumen: ${document.name}',
-        ),
-      );
-    }
-  }
-
-  void _showContextMenu(BuildContext context) {
-    showModalBottomSheet(
-      context: context,
-      shape: RoundedRectangleBorder(borderRadius: AppRadius.sheetRadius),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 40,
-              height: 4,
-              margin: const EdgeInsets.only(top: 12, bottom: 16),
-              decoration: BoxDecoration(
-                color: Colors.grey[300],
-                borderRadius: BorderRadius.circular(2),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              color: pal.amber,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTheme.jakarta(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: pal.amberLabel,
               ),
             ),
-            ListTile(
-              leading: const Icon(Icons.check_circle_outline_rounded, color: AppColors.accent2),
-              title: const Text('Pilih'),
-              onTap: () {
-                Navigator.pop(ctx);
-                onSelect?.call(document);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.edit_rounded, color: AppColors.primary),
-              title: const Text('Rename'),
-              onTap: () {
-                Navigator.pop(ctx);
-                onRename?.call();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.share_rounded, color: AppColors.info),
-              title: const Text('Share'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _shareDocument();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_rounded, color: AppColors.error),
-              title: Text('Hapus', style: TextStyle(color: AppColors.error)),
-              onTap: () {
-                Navigator.pop(ctx);
-                onDelete?.call();
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

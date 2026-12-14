@@ -1,93 +1,88 @@
-# 📄 DocScanner
+# DocScanner
 
-**DocScanner** adalah aplikasi pemindai dokumen pintar berbasis **Flutter** yang terintegrasi dengan **Native Android (Kotlin)** menggunakan **Google ML Kit**.
+DocScanner adalah aplikasi Android untuk memindai, mengedit, mengatur, dan membagikan dokumen. Aplikasi menggunakan **Flutter** untuk UI, **Rust** sebagai core pemrosesan gambar dan PDF, serta **Kotlin** untuk integrasi fitur Android.
 
-Aplikasi ini menawarkan pengalaman memindai dokumen yang cepat, akurat, dan ringan, dengan kemampuan deteksi tepi otomatis dan pemrosesan gambar tingkat lanjut.
+## Fitur
 
----
+- Memindai dokumen multi-halaman menggunakan Google ML Kit Document Scanner.
+- Mengimpor gambar dan PDF, serta menerima berkas melalui Android Share.
+- Mengedit halaman secara non-destruktif: potong perspektif, putar, atur gambar, dan pilih filter.
+- Filter dokumen: Asli, B&W Pro, Magic Color, Hapus Bayangan, dan Abu-abu.
+- OCR on-device dengan Google ML Kit Text Recognition.
+- Menyimpan tanda tangan dan menempatkannya pada halaman.
+- Membuat PDF dengan estimasi ukuran, kompresi, nomor halaman, watermark, dan teks OCR yang dapat dicari.
+- Menggabungkan dan mengurutkan halaman PDF tanpa merasterisasi ulang dokumen.
+- Mengelola dokumen, pencarian, serta ekspor gambar dan PDF.
 
-## ✨ Fitur Utama
+## Arsitektur
 
-✅ **Smart Scan (Native ML Kit)**
-Menggunakan teknologi *On-Device Machine Learning* dari Google untuk:
-- Deteksi tepi dokumen otomatis.
-- Pemotongan (Auto-Crop) presisi.
-- Koreksi perspektif (meluruskan dokumen miring).
-- Pembersihan noda dan bayangan.
+| Lapisan | Teknologi | Tanggung jawab |
+| --- | --- | --- |
+| UI dan state | Flutter / Dart | Layar aplikasi, navigasi, interaksi, state editor, dan metadata dokumen |
+| Core engine | Rust + `flutter_rust_bridge` | Pemrosesan gambar, crop perspektif, filter, thumbnail, estimasi ukuran, dan operasi PDF |
+| Integrasi Android | Kotlin | ML Kit Document Scanner, share intent, penyimpanan MediaStore/SAF, dan thumbnail PDF |
+| OCR | Google ML Kit | Pengenalan teks di perangkat dan penyediaan data untuk lapisan teks PDF |
 
-✅ **Image Editor**
-Fitur pengeditan gambar bawaan:
-- **Filter:** Original, Grayscale, Black & White, dan Magic Color.
-- **Rotate:** Putar dokumen agar orientasinya pas.
+Perubahan editor disimpan sebagai resep edit; gambar sumber tidak ditimpa saat pengguna mengubah crop, rotasi, atau filter. Pemrosesan inti berjalan lokal di perangkat. ML Kit menyediakan pemindaian dan OCR, sedangkan Rust menjalankan pipeline gambar dan PDF.
 
-✅ **Manajemen Dokumen**
-- Simpan hasil scan dalam galeri aplikasi.
-- Ganti nama (Rename) dan Hapus dokumen.
-- Pencarian (Search) cepat.
+## Persyaratan Pengembangan
 
-✅ **Performa Tinggi**
-- UI/UX modern dan responsif (Flutter).
-- Pemrosesan gambar di level Native (Kotlin) untuk kecepatan maksimal.
-- Ukuran aplikasi optimal (~20MB release).
+- Flutter SDK yang memenuhi batas di `pubspec.yaml` dan Android SDK.
+- Android NDK `28.2.13676358` (versi yang ditetapkan pada konfigurasi Gradle).
+- Rust stable, Cargo, dan Visual Studio C++ Build Tools untuk pengembangan di Windows.
+- `cargo-ndk` dan `flutter_rust_bridge_codegen` versi `2.13.0`.
+- Target Android Rust: `aarch64-linux-android`, `armv7-linux-androideabi`, dan `x86_64-linux-android`.
 
----
+## Menyiapkan dan Menjalankan
 
-## 🛠️ Teknologi yang Digunakan
+Jalankan dari root repository:
 
-| Komponen | Teknologi | Deskripsi |
-| :--- | :--- | :--- |
-| **Framework UI** | ![Flutter](https://img.shields.io/badge/Flutter-02569B?style=flat&logo=flutter&logoColor=white) | Membangun antarmuka yang indah dan cross-platform. |
-| **Bahasa Utama** | ![Dart](https://img.shields.io/badge/Dart-0175C2?style=flat&logo=dart&logoColor=white) | Logika aplikasi dan manajemen state. |
-| **Native Integration** | ![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?style=flat&logo=kotlin&logoColor=white) | Jembatan ke fitur sistem Android & ML Kit. |
-| **Scanner Engine** | ![ML Kit](https://img.shields.io/badge/Google_ML_Kit-4285F4?style=flat&logo=google&logoColor=white) | Otak cerdas di balik fitur scanning. |
+```powershell
+flutter pub get
+flutter_rust_bridge_codegen generate
+flutter analyze
+flutter test
+```
 
----
+Jalankan pengujian Rust:
 
-## 🚀 Cara Menjalankan
+```powershell
+cargo test --manifest-path rust/Cargo.toml
+```
 
-### Prasyarat
-- Flutter SDK terinstall.
-- Android Studio / VS Code.
-- Perangkat Android (Fisik atau Emulator).
+Sebelum build Android, pastikan target Rust sudah terpasang dan `ANDROID_NDK_HOME` menunjuk ke Android NDK yang sesuai. Dari folder `rust`, build library untuk ABI Android:
 
-### Langkah-langkah
-1. **Clone Repository**
-   ```bash
-   git clone https://github.com/username/docscanner.git
-   cd docscanner
-   ```
+```powershell
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -p 24 -o ..\android\app\src\main\jniLibs build --release
+```
 
-2. **Install Dependencies**
-   ```bash
-   flutter pub get
-   ```
+Lalu, dari root repository, build APK:
 
-3. **Jalankan Aplikasi**
-   Pastikan HP terhubung via USB, lalu:
-   ```bash
-   flutter run
-   ```
+```powershell
+flutter build apk --release
+```
 
-4. **Build APK (Release)**
-   Untuk membuat file mentahan siap install:
-   ```bash
-   flutter build apk --release
-   ```
-   File APK akan muncul di: `build/app/outputs/flutter-apk/app-release.apk`
+APK hasil build tersedia di `build\app\outputs\flutter-apk\app-release.apk`.
 
----
+## Struktur Repository
 
-## 📂 Struktur Project
-- `lib/`: Kode utama Flutter (UI, Logic).
-- `android/`: Kode Native Android (Kotlin & Gradle).
-- `assets/`: Gambar dan ikon (jika ada).
+```text
+android/       Integrasi Android dan konfigurasi build
+assets/        Ikon dan aset aplikasi
+lib/           UI Flutter, model, state, dan service aplikasi
+lib/src/rust/  Binding Dart hasil codegen flutter_rust_bridge
+rust/          Core engine Rust, API FFI, pipeline gambar, dan PDF
+test/          Tes Flutter
+rust/tests/    Tes Rust untuk pemrosesan gambar dan PDF
+```
 
----
+## Kompatibilitas dan Data
 
-## 📝 Catatan Penting
-Aplikasi ini menggunakan **MethodChannel** untuk berkomunikasi antara Flutter dan Kotlin.
-- **Flutter** meminta scan -> **Kotlin** membuka Google Scanner -> **Kotlin** mengembalikan hasil foto ke **Flutter**.
+- Minimum Android SDK: 24.
+- `documents.json` disimpan di direktori privat aplikasi `DocScanner` agar data dokumen lama dapat dipertahankan saat migrasi dari versi sebelumnya.
+- Izin akses penyimpanan luas tidak diperlukan untuk ekspor; penyimpanan publik menggunakan MediaStore atau pemilih dokumen sistem.
 
----
+## Versi
 
-Made with ❤️ by Muhamad Alwan Suryadi
+Versi aplikasi dan crate Rust saat ini adalah `2.0.0`. Lihat `pubspec.yaml` dan `rust/Cargo.toml` untuk detail versi dan dependensi.

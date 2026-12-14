@@ -2,19 +2,21 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:path/path.dart' as p;
-import 'package:printing/printing.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import '../../config/app_theme.dart';
 import '../../services/file_service.dart';
+import '../../services/native_scanner_channel.dart';
 import '../../services/pdf_service.dart';
 import '../../services/settings_service.dart';
 import '../../widgets/gallery_selection_callback.dart';
 import 'pdf_page_editor_screen.dart';
 
-/// Screen that displays all saved PDFs from Download/DocScanner/PDF
-/// Allows users to open, share, and delete PDFs directly from the app.
+/// Displays exported and imported PDFs from app-private storage, with native PdfRenderer thumbnails,
+/// lossless page reordering/deletion, compression, MediaStore Download export, and sharing.
 class PdfGalleryScreen extends StatefulWidget {
   final bool isGridView;
   final GallerySelectionChanged? onSelectionChange;
@@ -31,12 +33,13 @@ class PdfGalleryScreen extends StatefulWidget {
 
 class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   final FileService _fileService = FileService();
+  final NativeScannerChannel _nativeChannel = NativeScannerChannel();
   List<File> _pdfFiles = [];
   bool _isLoading = true;
 
   bool _isSelectMode = false;
   final Set<String> _selectedPaths = {};
-  
+
   static final Map<String, Uint8List> _thumbnailCache = {};
 
   Future<Uint8List?> _generatePdfThumbnail(File file) async {
@@ -44,15 +47,23 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       return _thumbnailCache[file.path];
     }
     try {
-      final bytes = await file.readAsBytes();
-      await for (final page in Printing.raster(bytes, pages: [0], dpi: 72)) {
-        final image = await page.toPng();
-        _thumbnailCache[file.path] = image;
-        return image;
+      final tempDir = await getTemporaryDirectory();
+      final outPath = p.join(
+        tempDir.path,
+        'pdf_thumb_cover_${file.path.hashCode.abs()}.jpg',
+      );
+      final saved = await _nativeChannel.renderPdfPageThumb(
+        pdfPath: file.path,
+        pageIndex: 0,
+        maxWidth: 320,
+        outputPath: outPath,
+      );
+      if (saved != null && File(saved).existsSync()) {
+        final bytes = await File(saved).readAsBytes();
+        _thumbnailCache[file.path] = bytes;
+        return bytes;
       }
-    } catch (e) {
-      return null;
-    }
+    } catch (_) {}
     return null;
   }
 
@@ -65,6 +76,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   Future<void> _loadPdfs() async {
     setState(() => _isLoading = true);
     final files = await _fileService.listSavedPdfs();
+    if (!mounted) return;
     setState(() {
       _pdfFiles = files;
       _isLoading = false;
@@ -73,7 +85,6 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
 
   Future<void> _compressPdf(File file, String name) async {
     if (!mounted) return;
-
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -83,13 +94,15 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
     );
 
     try {
-      final level = await SettingsService().loadCompressionLevel();
-      final result =
-          await PdfService().recompressExistingPdf(file.path, level: level);
+      final settings = await SettingsService().loadSettings();
+      final result = await PdfService().recompressExistingPdf(
+        file.path,
+        targetSizeMb: settings.defaultTargetMb,
+      );
       _thumbnailCache.remove(file.path);
 
       if (!mounted) return;
-      Navigator.pop(context); // close loading dialog
+      Navigator.pop(context);
 
       await showDialog(
         context: context,
@@ -97,7 +110,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
           shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
           title: const Text('Kompres Selesai'),
           content: Text(
-            '"$name"\n${_fileService.formatBytes(result.before)} → ${_fileService.formatBytes(result.after)}',
+            '"$name"\n${_fileService.formatBytes(result.before)} -> ${_fileService.formatBytes(result.after)}',
           ),
           actions: [
             ElevatedButton(
@@ -114,6 +127,32 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Gagal kompres: $e'),
+          backgroundColor: AppColors.error,
+        ),
+      );
+    }
+  }
+
+  Future<void> _exportToPublicDownloads(File file) async {
+    try {
+      final dest = await _nativeChannel.saveToDownloads(
+        sourcePath: file.path,
+        fileName: p.basename(file.path),
+        mimeType: 'application/pdf',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Disimpan ke $dest'),
+          backgroundColor: AppColors.secondary,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal menyimpan ke Perangkat: $e'),
           backgroundColor: AppColors.error,
         ),
       );
@@ -142,7 +181,8 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
     );
 
     if (confirmed == true) {
-      await _fileService.deletePdf(file.path);
+      await _fileService.deleteFile(file.path);
+      _thumbnailCache.remove(file.path);
       _loadPdfs();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -150,8 +190,6 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
             content: Text('"$name" berhasil dihapus'),
             backgroundColor: AppColors.secondary,
             behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(AppRadius.sm)),
           ),
         );
       }
@@ -159,16 +197,14 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   }
 
   void _updateParentSelection() {
-    if (widget.onSelectionChange != null) {
-      widget.onSelectionChange!(
-        _isSelectMode,
-        _selectedPaths.length,
-        _selectAll,
-        _deleteSelected,
-        _shareSelected,
-        _cancelSelection,
-      );
-    }
+    widget.onSelectionChange?.call(
+      _isSelectMode,
+      _selectedPaths.length,
+      _selectAll,
+      _deleteSelected,
+      _shareSelected,
+      _cancelSelection,
+    );
   }
 
   void _selectAll() {
@@ -177,8 +213,9 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
         _selectedPaths.clear();
         _isSelectMode = false;
       } else {
-        _selectedPaths.clear();
-        _selectedPaths.addAll(_pdfFiles.map((f) => f.path));
+        _selectedPaths
+          ..clear()
+          ..addAll(_pdfFiles.map((f) => f.path));
         _isSelectMode = true;
       }
       _updateParentSelection();
@@ -195,7 +232,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
 
   void _shareSelected() {
     if (_selectedPaths.isEmpty) return;
-    final files = _selectedPaths.map((path) => XFile(path)).toList();
+    final files = _selectedPaths.map(XFile.new).toList();
     SharePlus.instance.share(
       ShareParams(
         files: files,
@@ -212,7 +249,9 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
         title: const Text('Hapus PDF?'),
-        content: Text('Apakah kamu yakin ingin menghapus ${_selectedPaths.length} PDF terpilih?'),
+        content: Text(
+          'Apakah kamu yakin ingin menghapus ${_selectedPaths.length} PDF terpilih?',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -230,7 +269,8 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
     if (confirmed == true) {
       setState(() => _isLoading = true);
       for (final path in _selectedPaths) {
-        await _fileService.deletePdf(path);
+        await _fileService.deleteFile(path);
+        _thumbnailCache.remove(path);
       }
       _cancelSelection();
       _loadPdfs();
@@ -256,13 +296,11 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-        title: const Text('Rename PDF'),
+        title: const Text('Ganti Nama PDF'),
         content: TextField(
           controller: controller,
           autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'Nama baru',
-          ),
+          decoration: const InputDecoration(hintText: 'Nama baru'),
         ),
         actions: [
           TextButton(
@@ -279,26 +317,17 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
 
     if (newName != null && newName.isNotEmpty && newName != currentName) {
       final dir = p.dirname(file.path);
-      final newPath = p.join(dir, '$newName.pdf');
+      final safeName = FileService.sanitizeFileName(newName);
+      final newPath = p.join(dir, '$safeName.pdf');
       try {
         await file.rename(newPath);
+        _thumbnailCache.remove(file.path);
         _loadPdfs();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Berhasil di-rename ke "$newName"'),
-              backgroundColor: AppColors.secondary,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(AppRadius.sm)),
-            ),
-          );
-        }
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Gagal rename: $e'),
+              content: Text('Gagal mengganti nama: $e'),
               backgroundColor: AppColors.error,
             ),
           );
@@ -313,7 +342,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       if (result.type != ResultType.done && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Tidak bisa membuka PDF: ${result.message}'),
+            content: Text('Tidak dapat membuka PDF: ${result.message}'),
             backgroundColor: AppColors.error,
           ),
         );
@@ -331,132 +360,140 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   }
 
   Future<void> _sharePdf(File file) async {
-    try {
-      await SharePlus.instance.share(
-        ShareParams(files: [XFile(file.path)]),
-      );
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal share: $e'),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-    }
+    await SharePlus.instance.share(ShareParams(files: [XFile(file.path)]));
   }
 
   void _showPdfOptions(File file, Map<String, dynamic> info) {
+    final pal = AppPalette.of(context);
     showModalBottomSheet(
       context: context,
-      backgroundColor: AppColors.surfaceDark,
+      backgroundColor: pal.sheet,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
       builder: (ctx) => SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: SingleChildScrollView(
             child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Handle bar
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              // File name header
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Text(
-                  info['name'] as String,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: pal.handle,
+                    borderRadius: BorderRadius.circular(2),
                   ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
                 ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                info['sizeFormatted'] as String,
-                style: const TextStyle(color: Colors.white54, fontSize: 12),
-              ),
-              const SizedBox(height: 16),
-              const Divider(color: Colors.white12, height: 1),
-              ListTile(
-                leading: const Icon(Icons.check_circle_outline_rounded, color: AppColors.accent2),
-                title: const Text('Pilih', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _toggleSelection(file.path);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.open_in_new_rounded, color: AppColors.primaryLight),
-                title: const Text('Buka', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _openPdf(file);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.edit_rounded, color: AppColors.accent1),
-                title: const Text('Rename', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _renamePdf(file, info['name'] as String);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.compress_rounded, color: AppColors.accent2),
-                title: const Text('Kompres', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _compressPdf(file, info['name'] as String);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.edit_note_rounded, color: AppColors.primaryLight),
-                title: const Text('Edit Halaman', style: TextStyle(color: Colors.white)),
-                onTap: () async {
-                  Navigator.pop(ctx);
-                  final changed = await Navigator.push<bool>(
-                    context,
-                    MaterialPageRoute(builder: (_) => PdfPageEditorScreen(pdfPath: file.path)),
-                  );
-                  if (changed == true) {
-                    _thumbnailCache.remove(file.path);
-                    _loadPdfs();
-                  }
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.share_rounded, color: AppColors.secondary),
-                title: const Text('Bagikan', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _sharePdf(file);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.delete_outline_rounded, color: AppColors.error),
-                title: const Text('Hapus', style: TextStyle(color: AppColors.error)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _deletePdf(file, info['name'] as String);
-                },
-              ),
-            ],
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: Text(
+                    info['name'] as String,
+                    style: TextStyle(
+                      color: pal.ink,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  info['sizeFormatted'] as String,
+                  style: TextStyle(color: pal.body, fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                Divider(color: pal.border, height: 1),
+                ListTile(
+                  leading: Icon(LucideIcons.externalLink, size: 20, color: pal.ink),
+                  title: Text('Buka PDF', style: TextStyle(color: pal.ink)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openPdf(file);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(LucideIcons.layers, size: 20, color: pal.ink),
+                  title: Text(
+                    'Susun / Hapus Halaman (Lossless)',
+                    style: TextStyle(color: pal.ink),
+                  ),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final changed = await Navigator.push<bool>(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => PdfPageEditorScreen(pdfPath: file.path),
+                      ),
+                    );
+                    if (changed == true) {
+                      _thumbnailCache.remove(file.path);
+                      _loadPdfs();
+                    }
+                  },
+                ),
+                ListTile(
+                  leading: Icon(LucideIcons.minimize2, size: 20, color: pal.ink),
+                  title: Text('Kompres Ukuran', style: TextStyle(color: pal.ink)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _compressPdf(file, info['name'] as String);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(LucideIcons.download, size: 20, color: pal.accent),
+                  title: Text(
+                    'Simpan ke Download/DocScanner/PDF',
+                    style: TextStyle(color: pal.ink),
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _exportToPublicDownloads(file);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(LucideIcons.pencil, size: 20, color: pal.ink),
+                  title: Text('Ganti Nama', style: TextStyle(color: pal.ink)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _renamePdf(file, info['name'] as String);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(
+                    LucideIcons.share2,
+                    size: 20,
+                    color: pal.sage,
+                  ),
+                  title: Text('Bagikan', style: TextStyle(color: pal.ink)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _sharePdf(file);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(
+                    LucideIcons.trash2,
+                    size: 20,
+                    color: pal.danger,
+                  ),
+                  title: Text(
+                    'Hapus',
+                    style: TextStyle(
+                      color: pal.danger,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _deletePdf(file, info['name'] as String);
+                  },
+                ),
+              ],
             ),
           ),
         ),
@@ -471,7 +508,6 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
         child: CircularProgressIndicator(color: AppColors.primary),
       );
     }
-
     if (_pdfFiles.isEmpty) {
       return _buildEmptyState();
     }
@@ -481,10 +517,10 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
       color: AppColors.primary,
       child: widget.isGridView
           ? GridView.builder(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 100),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 128),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 2,
-                childAspectRatio: 0.85,
+                childAspectRatio: 0.82,
                 crossAxisSpacing: 14,
                 mainAxisSpacing: 14,
               ),
@@ -496,7 +532,7 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
               },
             )
           : ListView.builder(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 100),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 128),
               itemCount: _pdfFiles.length,
               itemBuilder: (context, index) {
                 final file = _pdfFiles[index];
@@ -508,65 +544,73 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   }
 
   Widget _buildEmptyState() {
+    final pal = AppPalette.of(context);
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: AppColors.accent2.withValues(alpha: 0.1),
-              shape: BoxShape.circle,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                color: pal.tray,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                LucideIcons.fileText,
+                size: 32,
+                color: pal.ink,
+              ),
             ),
-            child: const Icon(
-              Icons.picture_as_pdf_rounded,
-              size: 64,
-              color: AppColors.accent2,
+            const SizedBox(height: 16),
+            Text(
+              'Belum ada file PDF tersimpan',
+              style: Theme.of(context).textTheme.titleLarge,
             ),
-          ),
-          const SizedBox(height: 20),
-          Text(
-            'Belum ada PDF',
-            style: Theme.of(context).textTheme.headlineMedium,
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Buat PDF dari halaman editor',
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-        ],
+            const SizedBox(height: 6),
+            Text(
+              'Ekspor dokumen ke PDF dari Editor atau gunakan alat Gabung PDF.',
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildCheckbox(bool isSelected) {
     return Container(
-      width: 24,
-      height: 24,
+      width: 26,
+      height: 26,
       decoration: BoxDecoration(
-        color: isSelected ? AppColors.accent2 : Colors.black.withValues(alpha: 0.2),
+        color:
+            isSelected ? AppColors.accent2 : Colors.black.withValues(alpha: 0.3),
         shape: BoxShape.circle,
         border: Border.all(
-          color: isSelected ? AppColors.accent2 : Colors.white.withValues(alpha: 0.8),
+          color: isSelected ? AppColors.accent2 : Colors.white,
           width: 2,
         ),
       ),
       child: isSelected
-          ? const Icon(Icons.check_rounded, color: Colors.white, size: 16)
+          ? const Icon(LucideIcons.check, color: Colors.white, size: 15)
           : null,
     );
   }
 
   Widget _buildPdfGridCard(File file, Map<String, dynamic> info) {
+    final pal = AppPalette.of(context);
     final modified = info['modified'] as DateTime;
     final dateStr = DateFormat('dd MMM').format(modified);
     final isSelected = _selectedPaths.contains(file.path);
 
     return Material(
-      color: Theme.of(context).cardTheme.color,
-      borderRadius: AppRadius.cardRadius,
+      color: pal.surface,
+      borderRadius: BorderRadius.circular(18),
       child: InkWell(
-        borderRadius: AppRadius.cardRadius,
+        borderRadius: BorderRadius.circular(18),
         onTap: () {
           if (_isSelectMode) {
             _toggleSelection(file.path);
@@ -575,97 +619,101 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
           }
         },
         onLongPress: () {
-          if (!_isSelectMode) {
-            _showPdfOptions(file, info);
-          }
+          if (!_isSelectMode) _showPdfOptions(file, info);
         },
         child: Container(
           decoration: BoxDecoration(
-            border: isSelected ? Border.all(color: AppColors.accent2, width: 2) : null,
-            borderRadius: AppRadius.cardRadius,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: isSelected ? pal.accent : pal.border,
+              width: isSelected ? 2 : 1,
+            ),
           ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // PDF Thumbnail Background
-              FutureBuilder<Uint8List?>(
-                future: _generatePdfThumbnail(file),
-                builder: (context, snapshot) {
-                  if (snapshot.hasData) {
-                    return Image.memory(
-                      snapshot.data!,
-                      fit: BoxFit.cover,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(17),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                FutureBuilder<Uint8List?>(
+                  future: _generatePdfThumbnail(file),
+                  builder: (context, snapshot) {
+                    if (snapshot.hasData) {
+                      return Image.memory(snapshot.data!, fit: BoxFit.cover);
+                    }
+                    return Container(
+                      color: pal.tray,
+                      child: Center(
+                        child: Icon(
+                          LucideIcons.fileText,
+                          color: pal.accent,
+                          size: 36,
+                        ),
+                      ),
                     );
-                  }
-                  return Container(
-                    color: Theme.of(context).cardTheme.color,
-                    child: Center(
-                      child: Container(
-                        width: 56,
-                        height: 56,
-                        decoration: BoxDecoration(
-                          color: AppColors.error.withValues(alpha: 0.12),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.picture_as_pdf_rounded,
-                          color: AppColors.error,
-                          size: 30,
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              // Info Overlay
-              Positioned(
-                bottom: 0, left: 0, right: 0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Colors.black.withValues(alpha: 0.8)],
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        info['name'] as String,
-                        style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${info['sizeFormatted']} • $dateStr',
-                        style: const TextStyle(color: Colors.white70, fontSize: 10),
-                      ),
-                    ],
-                  ),
+                  },
                 ),
-              ),
-              if (isSelected)
-                Container(
-                  decoration: BoxDecoration(
-                    color: AppColors.accent2.withValues(alpha: 0.15),
-                    borderRadius: AppRadius.cardRadius,
-                  ),
-                ),
-              if (_isSelectMode)
                 Positioned(
-                  top: 8,
-                  right: 8,
-                  child: GestureDetector(
-                    onTap: () => _toggleSelection(file.path),
-                    behavior: HitTestBehavior.opaque,
-                    child: _buildCheckbox(isSelected),
+                  top: 6,
+                  right: 6,
+                  child: IconButton(
+                    icon: Icon(
+                      LucideIcons.ellipsis,
+                      size: 18,
+                      color: pal.ink,
+                    ),
+                    style: IconButton.styleFrom(
+                      backgroundColor: pal.surface.withValues(alpha: 0.92),
+                      minimumSize: const Size(36, 36),
+                    ),
+                    tooltip: 'Opsi PDF',
+                    onPressed: () => _showPdfOptions(file, info),
                   ),
                 ),
-            ],
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: Container(
+                    padding: const EdgeInsets.all(10),
+                    color: pal.surface,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          info['name'] as String,
+                          style: TextStyle(
+                            color: pal.ink,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '$dateStr · ${info['sizeFormatted']}',
+                          style: TextStyle(
+                            color: pal.body,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (_isSelectMode)
+                  Positioned(
+                    top: 8,
+                    left: 8,
+                    child: GestureDetector(
+                      onTap: () => _toggleSelection(file.path),
+                      behavior: HitTestBehavior.opaque,
+                      child: _buildCheckbox(isSelected),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -673,17 +721,18 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
   }
 
   Widget _buildPdfListCard(File file, Map<String, dynamic> info) {
+    final pal = AppPalette.of(context);
     final modified = info['modified'] as DateTime;
-    final dateStr = DateFormat('dd MMM yyyy, HH:mm').format(modified);
+    final dateStr = DateFormat('dd MMM yyyy').format(modified);
     final isSelected = _selectedPaths.contains(file.path);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
-        color: Theme.of(context).cardTheme.color,
-        borderRadius: AppRadius.cardRadius,
+        color: pal.surface,
+        borderRadius: BorderRadius.circular(18),
         child: InkWell(
-          borderRadius: AppRadius.cardRadius,
+          borderRadius: BorderRadius.circular(18),
           onTap: () {
             if (_isSelectMode) {
               _toggleSelection(file.path);
@@ -692,24 +741,24 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
             }
           },
           onLongPress: () {
-            if (!_isSelectMode) {
-              _showPdfOptions(file, info);
-            }
+            if (!_isSelectMode) _showPdfOptions(file, info);
           },
           child: Container(
+            padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              border: isSelected ? Border.all(color: AppColors.accent2, width: 2) : null,
-              borderRadius: AppRadius.cardRadius,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: isSelected ? pal.accent : pal.border,
+                width: isSelected ? 2 : 1,
+              ),
             ),
-            padding: const EdgeInsets.all(14),
             child: Row(
               children: [
-                // PDF Thumbnail
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(10),
                   child: SizedBox(
                     width: 48,
-                    height: 48,
+                    height: 60,
                     child: FutureBuilder<Uint8List?>(
                       future: _generatePdfThumbnail(file),
                       builder: (context, snapshot) {
@@ -720,13 +769,11 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
                           );
                         }
                         return Container(
-                          decoration: BoxDecoration(
-                            color: AppColors.error.withValues(alpha: 0.12),
-                          ),
-                          child: const Icon(
-                            Icons.picture_as_pdf_rounded,
-                            color: AppColors.error,
-                            size: 26,
+                          color: pal.tray,
+                          child: Icon(
+                            LucideIcons.fileText,
+                            color: pal.accent,
+                            size: 22,
                           ),
                         );
                       },
@@ -734,79 +781,41 @@ class _PdfGalleryScreenState extends State<PdfGalleryScreen> {
                   ),
                 ),
                 const SizedBox(width: 14),
-                // File info
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         info['name'] as String,
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: pal.ink,
+                        ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.access_time_rounded,
-                            size: 12,
-                            color: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.color
-                                ?.withValues(alpha: 0.6),
-                          ),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              dateStr,
-                              style: Theme.of(context).textTheme.labelMedium,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Icon(
-                            Icons.sd_storage_rounded,
-                            size: 12,
-                            color: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.color
-                                ?.withValues(alpha: 0.6),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            info['sizeFormatted'] as String,
-                            style: Theme.of(context).textTheme.labelMedium,
-                          ),
-                        ],
+                      Text(
+                        '$dateStr · ${info['sizeFormatted']}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: pal.body,
+                        ),
                       ),
                     ],
                   ),
                 ),
-                // Action button or Checkbox
                 if (_isSelectMode)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8.0),
-                    child: GestureDetector(
-                      onTap: () => _toggleSelection(file.path),
-                      behavior: HitTestBehavior.opaque,
-                      child: _buildCheckbox(isSelected),
-                    ),
+                  GestureDetector(
+                    onTap: () => _toggleSelection(file.path),
+                    child: _buildCheckbox(isSelected),
                   )
                 else
                   IconButton(
-                    icon: const Icon(Icons.more_vert_rounded, size: 20),
-                    color: Theme.of(context)
-                        .textTheme
-                        .bodyMedium
-                        ?.color
-                        ?.withValues(alpha: 0.6),
+                    icon: Icon(LucideIcons.ellipsis, size: 18, color: pal.ink),
+                    tooltip: 'Opsi PDF',
                     onPressed: () => _showPdfOptions(file, info),
-                    tooltip: 'Opsi',
                   ),
               ],
             ),

@@ -1,1375 +1,2461 @@
 import 'dart:io';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
-import 'package:share_plus/share_plus.dart';
-import 'package:uuid/uuid.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+
 import '../../config/app_theme.dart';
-import '../../config/app_routes.dart';
+import '../../models/recipe_extensions.dart';
 import '../../models/scan_document.dart';
 import '../../models/scan_page.dart';
 import '../../services/file_service.dart';
-import '../../services/image_processing_service.dart';
-import '../../services/ocr_service.dart';
-import '../../services/pdf_service.dart';
+import '../../services/native_scanner_channel.dart';
 import '../../services/settings_service.dart';
-import '../../models/app_settings.dart';
-import '../../widgets/filter_chip_bar.dart';
-import '../../widgets/pdf_name_dialog.dart';
-import '../../widgets/reorderable_image_grid.dart';
-import 'package:path/path.dart' as p;
+import '../../src/rust/pipeline/recipe.dart';
+import '../crop/crop_screen.dart';
+import '../export/export_sheet.dart';
+import '../inspector/inspector_screen.dart';
+import 'editor_controller.dart';
 
-/// Editor screen — filters, rotation, batch page management
+/// Screen 03: Editor Pro — consistent Light/Dark theme, 120Hz transition-safe preview loading,
+/// on-demand Before/After Split Compare, and flexible Save (New Group, Export, or Append to Another Group).
 class EditorScreen extends StatefulWidget {
-  final List<String> imagePaths;
-
-  /// True when [imagePaths] already went through Google's ML Kit document
-  /// scanner (which has its own crop/filter/clean editing step). In that
-  /// case the redundant Rotate/Crop/Filter tools here are hidden — only
-  /// Tanda Tangan (our unique feature) and Save stay visible. Images that
-  /// arrive via share/import (never edited) still get the full toolbar.
-  final bool fromScan;
-
-  /// Set when opening an already-saved document from Home to view/edit it.
-  /// Page deletions persist straight back into this document (delete the
-  /// file + update documents.json) instead of only changing local state,
-  /// and leaving without changes won't show a "discard scan" warning since
-  /// nothing new was scanned. [pageIds] must be the same length/order as
-  /// [imagePaths] so deletions know which saved page to remove.
+  final ScanDocument? document;
+  final List<String>? imagePaths;
   final String? documentId;
   final List<String>? pageIds;
+  final String? initialDocumentName;
+  final String initialCategory;
+  final bool fromScan;
+  final int initialPageIndex;
+  final InspectorTab? autoOpenInspectorTab;
+  final EditorController? controllerOverride;
 
   const EditorScreen({
     super.key,
-    required this.imagePaths,
-    this.fromScan = false,
+    this.document,
+    this.imagePaths,
     this.documentId,
     this.pageIds,
-  });
+    this.initialDocumentName,
+    this.initialCategory = DocumentCategories.document,
+    this.fromScan = false,
+    this.initialPageIndex = 0,
+    this.autoOpenInspectorTab,
+    this.controllerOverride,
+  }) : assert(
+          document != null ||
+              imagePaths != null ||
+              controllerOverride != null,
+          'EditorScreen requires document, imagePaths, or controllerOverride',
+        );
 
   @override
   State<EditorScreen> createState() => _EditorScreenState();
 }
 
 class _EditorScreenState extends State<EditorScreen> {
-  final ImageProcessingService _imageService = ImageProcessingService();
-  final PdfService _pdfService = PdfService();
+  static const List<DocumentFilter> _filterOrder = [
+    DocumentFilter.original,
+    DocumentFilter.bwPro,
+    DocumentFilter.magicColor,
+    DocumentFilter.shadowRemoval,
+    DocumentFilter.grayscale,
+  ];
+
+  late final EditorController _controller;
+  late final bool _ownsController;
+  final NativeScannerChannel _scannerChannel = NativeScannerChannel();
   final FileService _fileService = FileService();
-  final OcrService _ocrService = OcrService();
-  final SettingsService _settingsService = SettingsService();
-  AppSettings _settings = const AppSettings();
+  final ImagePicker _imagePicker = ImagePicker();
 
-  late List<String> _currentPaths;
-  List<String>? _pageIds; // kept in lockstep with _currentPaths when editing an existing document
-  int _currentPageIndex = 0;
-  String _selectedFilter = 'Original';
-  bool _isProcessing = false;
-  bool _isGridMode = false;
-  bool _isSelectMode = false;
-  final Set<int> _selectedIndices = {};
-  final Map<int, Map<String, String>> _filterCache = {};
+  bool _showFilterPanel = true;
+  bool _showFineAdjustments = false;
+  double _splitRatio = 0.5;
+  bool _isSaving = false;
+  bool _routeListenerAttached = false;
+  final TransformationController _zoomController = TransformationController();
+  double _currentZoom = 1.0;
 
-  final List<String> _filters = ['Original', 'B&W', 'Magic', 'Grayscale'];
+  void _resetZoom() {
+    if (_currentZoom <= 1.01) return;
+    _zoomController.value = Matrix4.identity();
+    if (mounted) {
+      setState(() => _currentZoom = 1.0);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    _currentPaths = List.from(widget.imagePaths);
-    _pageIds = widget.pageIds == null ? null : List.from(widget.pageIds!);
-    // Default to grid mode when there are multiple pages
-    if (_currentPaths.length > 1) {
-      _isGridMode = true;
+    if (widget.controllerOverride != null) {
+      _controller = widget.controllerOverride!;
+      _ownsController = false;
+    } else if (widget.document != null) {
+      _controller = EditorController.fromDocument(
+        widget.document!,
+        initialIndex: widget.initialPageIndex,
+        deferInitialRender: true,
+      );
+      _ownsController = true;
+    } else {
+      final defaultFilter = SettingsService.notifier.value.defaultFilter;
+      _controller = EditorController.fromImagePaths(
+        widget.imagePaths!,
+        documentId: widget.documentId,
+        pageIds: widget.pageIds,
+        documentName: widget.initialDocumentName,
+        category: widget.initialCategory,
+        initialFilter: defaultFilter,
+        isNewScanSession: widget.documentId == null,
+        deferInitialRender: true,
+      );
+      _ownsController = true;
     }
-    _loadSettings();
+
+    if (widget.autoOpenInspectorTab != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _openInspector(widget.autoOpenInspectorTab!);
+        }
+      });
+    }
   }
 
-  Future<void> _loadSettings() async {
-    final settings = await _settingsService.loadSettings();
-    if (!mounted) return;
-    setState(() => _settings = settings);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_routeListenerAttached) {
+      _routeListenerAttached = true;
+      final anim = ModalRoute.of(context)?.animation;
+      if (anim == null || anim.isCompleted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _controller.startInitialPreviewIfNeeded();
+        });
+      } else {
+        void listener(AnimationStatus status) {
+          if (status == AnimationStatus.completed) {
+            anim.removeStatusListener(listener);
+            if (mounted) _controller.startInitialPreviewIfNeeded();
+          }
+        }
+
+        anim.addStatusListener(listener);
+      }
+    }
   }
 
   @override
   void dispose() {
-    _cleanupUnusedFilterCache();
+    _zoomController.dispose();
+    if (_ownsController) {
+      _controller.dispose();
+    }
     super.dispose();
   }
 
-  /// Delete filter-preview variants the user tried but didn't end up keeping
-  /// on each page, so they don't pile up as junk once the editor closes.
-  void _cleanupUnusedFilterCache() {
-    for (final entry in _filterCache.entries) {
-      final pageIndex = entry.key;
-      final activePath =
-          pageIndex < _currentPaths.length ? _currentPaths[pageIndex] : null;
-      for (final cachedPath in entry.value.values) {
-        if (cachedPath == activePath) continue;
-        try {
-          final file = File(cachedPath);
-          if (file.existsSync()) file.deleteSync();
-        } catch (_) {}
-      }
-    }
+  Duration _animDuration(BuildContext context, int ms) {
+    final disable = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    return disable ? Duration.zero : Duration(milliseconds: ms);
   }
 
-  Future<void> _applyFilter(String filter) async {
-    if (filter == _selectedFilter) return;
-
-    setState(() {
-      _selectedFilter = filter;
-      _isProcessing = true;
-    });
-
-    try {
-      String resultPath;
-
-      // Check cache first
-      final pageCache = _filterCache[_currentPageIndex] ?? {};
-      if (pageCache.containsKey(filter)) {
-        resultPath = pageCache[filter]!;
-      } else {
-        final originalPath = widget.imagePaths[_currentPageIndex];
-
-        switch (filter) {
-          case 'B&W':
-            resultPath = await _imageService.applyBlackAndWhite(originalPath);
-            break;
-          case 'Magic':
-            resultPath = await _imageService.applyMagicColor(originalPath);
-            break;
-          case 'Grayscale':
-            resultPath = await _imageService.applyGrayscale(originalPath);
-            break;
-          default:
-            resultPath = originalPath;
-        }
-
-        pageCache[filter] = resultPath;
-        _filterCache[_currentPageIndex] = pageCache;
-      }
-
-      setState(() {
-        _currentPaths[_currentPageIndex] = resultPath;
-        _isProcessing = false;
-      });
-    } catch (e) {
-      debugPrint('Filter error: $e');
-      setState(() => _isProcessing = false);
-    }
-  }
-
-  Future<void> _rotateCurrentPage() async {
-    setState(() => _isProcessing = true);
-    try {
-      final rotated = await _imageService.rotateClockwise(
-        _currentPaths[_currentPageIndex],
-      );
-      setState(() {
-        _currentPaths[_currentPageIndex] = rotated;
-        _isProcessing = false;
-      });
-    } catch (e) {
-      setState(() => _isProcessing = false);
-    }
-  }
-
-  /// Shared confirmation dialog for deleting 1+ pages, worded depending on
-  /// whether they're already-saved document pages or unsaved scan output.
-  Future<bool> _confirmDeletePages(int count) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-        title: const Text('Hapus Halaman?'),
-        content: Text(
-          widget.documentId != null
-              ? (count > 1
-                  ? '$count halaman terpilih akan dihapus permanen dari dokumen.'
-                  : 'Halaman ini akan dihapus permanen dari dokumen.')
-              : (count > 1
-                  ? '$count halaman terpilih akan dibuang dari hasil scan saat ini.'
-                  : 'Halaman ini akan dibuang dari hasil scan saat ini.'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Batal'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
-            child: const Text('Hapus'),
-          ),
-        ],
-      ),
-    );
-    return confirmed == true;
-  }
-
-  Future<void> _deleteCurrentPage() => _deletePageAt(_currentPageIndex);
-
-  Future<void> _deletePageAt(int index) async {
-    if (widget.documentId == null && _currentPaths.length <= 1) {
-      // Fresh scan/import, nothing persisted yet — just leave.
-      Navigator.pop(context);
-      return;
-    }
-    if (!await _confirmDeletePages(1)) return;
-    await _deletePagesFromDocument([index]);
-  }
-
-  Future<void> _deleteSelectedPages() async {
-    if (_selectedIndices.isEmpty) return;
-    final indices = _selectedIndices.toList();
-    if (!await _confirmDeletePages(indices.length)) return;
-
-    setState(() {
-      _isSelectMode = false;
-      _selectedIndices.clear();
-    });
-    await _deletePagesFromDocument(indices);
-  }
-
-  /// Removes the pages at [indices] from local state and, when editing an
-  /// already-saved document ([EditorScreen.documentId] set), deletes the
-  /// underlying files and persists the removal to documents.json too.
-  Future<void> _deletePagesFromDocument(List<int> indices) async {
-    final sortedIndices = indices.toList()..sort();
-    setState(() => _isProcessing = true);
-
-    if (widget.documentId != null && _pageIds != null) {
-      final idsToRemove = sortedIndices.map((i) => _pageIds![i]).toSet();
-      final documents = await _fileService.loadDocuments();
-      final docIndex = documents.indexWhere((d) => d.id == widget.documentId);
-      if (docIndex != -1) {
-        final doc = documents[docIndex];
-        final pagesToDelete =
-            doc.pages.where((p) => idsToRemove.contains(p.id)).toList();
-        doc.pages.removeWhere((p) => idsToRemove.contains(p.id));
-        doc.updatedAt = DateTime.now();
-
-        for (final page in pagesToDelete) {
-          try {
-            final file = File(page.imagePath);
-            if (await file.exists()) await file.delete();
-          } catch (_) {}
-        }
-
-        if (doc.pages.isEmpty) {
-          await _fileService.deleteDocument(doc.id);
-          documents.removeAt(docIndex);
-        }
-        await _fileService.saveDocuments(documents);
-      }
+  Future<bool> _confirmExitIfNeeded() async {
+    if (!_controller.hasUnsavedChanges) {
+      return true;
     }
 
-    if (!mounted) return;
-
-    setState(() {
-      for (final i in sortedIndices.reversed) {
-        _currentPaths.removeAt(i);
-        _pageIds?.removeAt(i);
-      }
-      if (_currentPageIndex >= _currentPaths.length) {
-        _currentPageIndex = _currentPaths.isEmpty ? 0 : _currentPaths.length - 1;
-      }
-      _isProcessing = false;
-    });
-
-    if (_currentPaths.isEmpty && mounted) {
-      Navigator.pop(context);
-    }
-  }
-
-  /// Per-item action menu shown on long-press of a grid tile — lets the
-  /// user delete/move/share/select a page without opening single-page view.
-  void _showPageOptions(int index) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surfaceDark,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              Text(
-                'Halaman ${index + 1}',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Divider(color: Colors.white12, height: 1),
-              ListTile(
-                leading: const Icon(Icons.check_circle_outline_rounded, color: AppColors.accent2),
-                title: const Text('Pilih', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _enterSelectMode(index);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.text_fields_rounded, color: AppColors.secondary),
-                title: const Text('Ekstrak Teks', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _extractText(index);
-                },
-              ),
-              if (widget.documentId != null)
-                ListTile(
-                  leading: const Icon(Icons.swap_horiz_rounded, color: AppColors.primaryLight),
-                  title: const Text('Pindah ke Grup Lain', style: TextStyle(color: Colors.white)),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _movePageToGroup(index);
-                  },
-                ),
-              ListTile(
-                leading: const Icon(Icons.share_rounded, color: AppColors.secondary),
-                title: const Text('Bagikan', style: TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _sharePage(index);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.delete_outline_rounded, color: AppColors.error),
-                title: const Text('Hapus', style: TextStyle(color: AppColors.error)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _deletePageAt(index);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// Runs on-device OCR on the page at [index] and shows the recognized
-  /// text in a copyable dialog. Never blocks the editor if recognition
-  /// fails or finds nothing — just reports it.
-  Future<void> _extractText(int index) async {
-    setState(() => _isProcessing = true);
-    try {
-      final result = await _ocrService.recognizeText(_currentPaths[index]);
-      if (!mounted) return;
-      setState(() => _isProcessing = false);
-
-      if (result.fullText.trim().isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Tidak ada teks terdeteksi di halaman ini')),
-        );
-        return;
-      }
-
-      showDialog(
+    final pal = AppPalette.of(context);
+    if (!_controller.isNewScanSession) {
+      final choice = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
+          backgroundColor: pal.sheet,
           shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-          title: const Text('Teks Terdeteksi'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: SelectableText(result.fullText),
+          title: Text(
+            'Simpan perubahan?',
+            style: AppTheme.jakarta(
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+              color: pal.ink,
+            ),
+          ),
+          content: Text(
+            'Perubahan pada halaman ini belum disimpan ke pustaka.',
+            style: AppTheme.jakarta(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: pal.body,
             ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Tutup'),
+              onPressed: () => Navigator.pop(ctx, 'discard'),
+              child: Text(
+                'Buang',
+                style: AppTheme.jakarta(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: pal.danger,
+                ),
+              ),
             ),
-            ElevatedButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: result.fullText));
-                Navigator.pop(ctx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Teks disalin ke clipboard')),
-                );
-              },
-              child: const Text('Salin'),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: Text(
+                'Batal',
+                style: AppTheme.jakarta(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: pal.body,
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              style: FilledButton.styleFrom(backgroundColor: pal.accent),
+              child: const Text('Simpan'),
             ),
           ],
         ),
       );
-    } catch (e) {
-      debugPrint('OCR error: $e');
-      if (mounted) {
-        setState(() => _isProcessing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal mengekstrak teks: $e'),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _sharePage(int index) async {
-    final path = _currentPaths[index];
-    if (!File(path).existsSync()) return;
-    await SharePlus.instance.share(
-      ShareParams(files: [XFile(path)]),
-    );
-  }
-
-  /// Moves a single page out of the current document into another existing
-  /// (or brand-new) document group — copies the file into the target
-  /// document's folder, removes it from this one, and persists both sides.
-  Future<void> _movePageToGroup(int index) async {
-    if (widget.documentId == null || _pageIds == null) return;
-
-    final documents = await _fileService.loadDocuments();
-    final otherDocs = documents.where((d) => d.id != widget.documentId).toList();
-
-    if (!mounted) return;
-    final selectedDocId = await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-        title: const Text('Pindahkan ke Grup Mana?'),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.create_new_folder_rounded, color: AppColors.primary),
-                title: const Text('➕ Buat Grup Baru', style: TextStyle(fontWeight: FontWeight.bold)),
-                onTap: () => Navigator.pop(ctx, 'NEW'),
-              ),
-              const Divider(),
-              if (otherDocs.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text('Belum ada grup lain'),
-                ),
-              ...otherDocs.map((doc) => ListTile(
-                    leading: const Icon(Icons.folder_rounded, color: AppColors.secondary),
-                    title: Text(doc.name),
-                    subtitle: Text('${doc.pages.length} halaman'),
-                    onTap: () => Navigator.pop(ctx, doc.id),
-                  )),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, null),
-            child: const Text('Batal'),
-          ),
-        ],
-      ),
-    );
-
-    if (selectedDocId == null || !mounted) return;
-
-    setState(() => _isProcessing = true);
-    try {
-      final currentDocIndex = documents.indexWhere((d) => d.id == widget.documentId);
-      if (currentDocIndex == -1) {
-        setState(() => _isProcessing = false);
-        return;
-      }
-      final currentDoc = documents[currentDocIndex];
-      final pageId = _pageIds![index];
-      final pageIndexInDoc = currentDoc.pages.indexWhere((p) => p.id == pageId);
-      if (pageIndexInDoc == -1) {
-        setState(() => _isProcessing = false);
-        return;
-      }
-      final page = currentDoc.pages[pageIndexInDoc];
-
-      String targetDocId;
-      String? newFolderPath;
-      if (selectedDocId == 'NEW') {
-        targetDocId = const Uuid().v4();
-        newFolderPath = await _fileService.createDocumentFolder(targetDocId);
-      } else {
-        targetDocId = selectedDocId;
-      }
-
-      final newPageId = const Uuid().v4();
-      final movedPath = await _fileService.saveImageToDocument(
-        targetDocId,
-        page.imagePath,
-        newPageId,
-      );
-      final movedPage = ScanPage(
-        id: newPageId,
-        imagePath: movedPath,
-        filterApplied: page.filterApplied,
-        rotation: page.rotation,
-      );
-
-      currentDoc.pages.removeAt(pageIndexInDoc);
-      currentDoc.updatedAt = DateTime.now();
-      try {
-        final oldFile = File(page.imagePath);
-        if (await oldFile.exists()) await oldFile.delete();
-      } catch (_) {}
-
-      if (selectedDocId == 'NEW') {
-        final nameController = TextEditingController(
-          text: 'Scan ${DateTime.now().day}/${DateTime.now().month}/${DateTime.now().year}',
-        );
-        if (!mounted) return;
-        final customName = await showDialog<String>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Nama Grup Baru'),
-            content: TextField(
-              controller: nameController,
-              autofocus: true,
-              decoration: const InputDecoration(hintText: 'Masukkan nama'),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, nameController.text.trim()),
-                child: const Text('Simpan'),
-              ),
-            ],
-          ),
-        );
-        final docName = (customName != null && customName.isNotEmpty)
-            ? customName
-            : nameController.text.trim();
-
-        final newDoc = ScanDocument(
-          id: targetDocId,
-          name: docName,
-          folderPath: newFolderPath!,
-          pages: [movedPage],
-        );
-        newDoc.thumbnailPath = await _imageService.generateThumbnail(movedPage.imagePath);
-        documents.add(newDoc);
-      } else {
-        final targetDoc = documents.firstWhere((d) => d.id == targetDocId);
-        targetDoc.pages.add(movedPage);
-        targetDoc.updatedAt = DateTime.now();
-      }
-
-      if (currentDoc.pages.isEmpty) {
-        await _fileService.deleteDocument(currentDoc.id);
-        documents.removeAt(currentDocIndex);
-      }
-
-      await _fileService.saveDocuments(documents);
-
-      if (!mounted) return;
-      setState(() {
-        _currentPaths.removeAt(index);
-        _pageIds?.removeAt(index);
-        if (_currentPageIndex >= _currentPaths.length) {
-          _currentPageIndex = _currentPaths.isEmpty ? 0 : _currentPaths.length - 1;
+      if (choice == 'save') {
+        final saved = await _controller.persistToLibrary();
+        if (mounted) {
+          Navigator.pop(context, saved);
         }
-        _isProcessing = false;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Halaman dipindahkan'),
-          backgroundColor: AppColors.secondary,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-
-      if (_currentPaths.isEmpty && mounted) {
-        Navigator.pop(context);
+        return false;
       }
-    } catch (e) {
-      debugPrint('Move page error: $e');
-      if (mounted) setState(() => _isProcessing = false);
-    }
-  }
-
-  Future<void> _saveDocument({List<String>? pathsToSave}) async {
-    final paths = pathsToSave ?? _currentPaths;
-    setState(() => _isProcessing = true);
-
-    try {
-      final documents = await _fileService.loadDocuments();
-
-      if (!mounted) return;
-      
-      // Dialog to choose group
-      final selectedDocId = await showDialog<String>(
-        context: context,
-        barrierDismissible: false,
-        builder: (BuildContext context) {
-          return AlertDialog(
-            title: const Text('Simpan ke Dokumen Mana?'),
-            content: SizedBox(
-              width: double.maxFinite,
-              child: ListView(
-                shrinkWrap: true,
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.create_new_folder_rounded, color: AppColors.primary),
-                    title: const Text('➕ Buat Grup Baru', style: TextStyle(fontWeight: FontWeight.bold)),
-                    onTap: () => Navigator.pop(context, 'NEW'),
-                  ),
-                  const Divider(),
-                  ...documents.map((doc) => ListTile(
-                    leading: const Icon(Icons.folder_rounded, color: AppColors.secondary),
-                    title: Text(doc.name),
-                    subtitle: Text('${doc.pages.length} halaman'),
-                    onTap: () => Navigator.pop(context, doc.id),
-                  )),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, null),
-                child: const Text('Batal'),
-              ),
-            ],
-          );
-        },
-      );
-
-      // User cancelled
-      if (selectedDocId == null) {
-        setState(() => _isProcessing = false);
-        return;
-      }
-
-      String docId;
-      String folderPath;
-      String docName;
-      int startIndex = 0;
-      ScanDocument? existingDoc;
-
-      if (selectedDocId == 'NEW') {
-        docId = const Uuid().v4();
-        folderPath = await _fileService.createDocumentFolder(docId);
-        
-        // Ask for new name
-        final nameController = TextEditingController(text: 'Scan ${DateTime.now().day}/${DateTime.now().month}/${DateTime.now().year}');
-        if (!mounted) return;
-        final customName = await showDialog<String>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Nama Dokumen Baru'),
-            content: TextField(
-              controller: nameController,
-              autofocus: true,
-              decoration: const InputDecoration(hintText: 'Masukkan nama'),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, nameController.text.trim()),
-                child: const Text('Simpan'),
-              ),
-            ],
-          ),
-        );
-        docName = (customName != null && customName.isNotEmpty) ? customName : nameController.text.trim();
-      } else {
-        existingDoc = documents.firstWhere((d) => d.id == selectedDocId);
-        docId = existingDoc.id;
-        folderPath = existingDoc.folderPath;
-        docName = existingDoc.name;
-        startIndex = existingDoc.pages.length;
-      }
-
-      // Save each page (compressed so the document folder stays light)
-      final pages = <ScanPage>[];
-      for (int i = 0; i < paths.length; i++) {
-        final pageId = const Uuid().v4();
-        final compressedPath = await _imageService.compressForOutput(
-          paths[i],
-          maxDimension: _settings.compressionLevel.maxDimension,
-          quality: _settings.compressionLevel.quality,
-        );
-        final savedPath = await _fileService.saveImageToDocument(
-          docId,
-          compressedPath,
-          pageId,
-        );
-
-        pages.add(ScanPage(
-          id: pageId,
-          imagePath: savedPath,
-          filterApplied: _selectedFilter.toLowerCase(),
-          orderIndex: startIndex + i,
-        ));
-      }
-
-      if (existingDoc != null) {
-        existingDoc.pages.addAll(pages);
-        existingDoc.updatedAt = DateTime.now();
-        existingDoc.thumbnailPath ??= await _imageService.generateThumbnail(
-          existingDoc.pages.first.displayPath,
-        );
-      } else {
-        // Create document
-        final doc = ScanDocument(
-          id: docId,
-          name: docName,
-          folderPath: folderPath,
-          pages: pages,
-        );
-        doc.thumbnailPath = await _imageService.generateThumbnail(pages.first.imagePath);
-        documents.insert(0, doc);
-      }
-
-      // Save to persistence
-      await _fileService.saveDocuments(documents);
-
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Dokumen berhasil disimpan!'),
-          backgroundColor: AppColors.secondary,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 1),
-          shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(AppRadius.sm)),
-        ),
-      );
-
-      Navigator.pushNamedAndRemoveUntil(
-          context, AppRoutes.home, (route) => false);
-    } catch (e) {
-      debugPrint('Save error: $e');
-      setState(() => _isProcessing = false);
-    }
-  }
-
-  Future<void> _generatePdf({List<String>? pathsToSave}) async {
-    final paths = pathsToSave ?? _currentPaths;
-    // Ask for PDF name (and per-PDF watermark) first
-    final defaultName = 'Scan_${DateTime.now().day}-${DateTime.now().month}-${DateTime.now().year}';
-
-    final result = await showPdfNameDialog(
-      context,
-      defaultName: defaultName,
-      defaultWatermarkText: _settings.watermarkText,
-    );
-
-    if (result == null) return;
-    final pdfName = result.name;
-
-    setState(() => _isProcessing = true);
-
-    try {
-      final pdfPath = _settings.useCustomSizeTarget
-          ? await _pdfService.generatePdfWithSizeTarget(
-              imagePaths: paths,
-              documentName: pdfName,
-              outputDir: '/storage/emulated/0/Download/DocScanner/PDF',
-              targetSizeMb: _settings.targetSizeMb,
-              showPageNumbers: _settings.showPageNumbers,
-              watermarkText: result.watermarkText,
-              makeSearchable: result.makeSearchable,
-            )
-          : await _pdfService.generatePdf(
-              imagePaths: paths,
-              documentName: pdfName,
-              outputDir: '/storage/emulated/0/Download/DocScanner/PDF',
-              level: _settings.compressionLevel,
-              showPageNumbers: _settings.showPageNumbers,
-              watermarkText: result.watermarkText,
-              makeSearchable: result.makeSearchable,
-            );
-      final pdfSize = await File(pdfPath).length();
-
-      if (!mounted) return;
-      setState(() => _isProcessing = false);
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-              'PDF "$pdfName" berhasil disimpan (${_fileService.formatBytes(pdfSize)})'),
-          backgroundColor: AppColors.secondary,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 1),
-        ),
-      );
-    } catch (e) {
-      debugPrint('PDF error: $e');
-      if (mounted) {
-        setState(() => _isProcessing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal menyimpan: $e'),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-    }
-  }
-
-  /// Get the paths to save based on current context
-  List<String> _getPathsToSave() {
-    if (_isSelectMode && _selectedIndices.isNotEmpty) {
-      final sorted = _selectedIndices.toList()..sort();
-      return sorted.map((i) => _currentPaths[i]).toList();
-    } else if (!_isGridMode) {
-      return [_currentPaths[_currentPageIndex]];
-    } else {
-      return List.from(_currentPaths);
-    }
-  }
-
-  String _getSaveLabel() {
-    if (_isSelectMode && _selectedIndices.isNotEmpty) {
-      return '${_selectedIndices.length} foto dipilih';
-    } else if (!_isGridMode) {
-      return 'Foto saat ini';
-    } else {
-      return 'Semua ${_currentPaths.length} foto';
-    }
-  }
-
-  void _showSaveOptions() {
-    final pathsToSave = _getPathsToSave();
-    final label = _getSaveLabel();
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surfaceDark,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const Text(
-                'Simpan Sebagai',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  label,
-                  style: const TextStyle(color: Colors.white38, fontSize: 12),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Divider(color: Colors.white12, height: 1),
-              ListTile(
-                leading: const Icon(Icons.folder_rounded, color: AppColors.secondary),
-                title: const Text('Simpan ke Grup', style: TextStyle(color: Colors.white)),
-                subtitle: const Text('Simpan ke grup dokumen baru atau yang ada',
-                    style: TextStyle(color: Colors.white38, fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _saveDocument(pathsToSave: pathsToSave);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.picture_as_pdf_rounded, color: AppColors.error),
-                title: const Text('Simpan sebagai PDF', style: TextStyle(color: Colors.white)),
-                subtitle: const Text('Muncul di tab Hasil PDF',
-                    style: TextStyle(color: Colors.white38, fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _generatePdf(pathsToSave: pathsToSave);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.image_rounded, color: AppColors.accent2),
-                title: const Text('Simpan sebagai Gambar', style: TextStyle(color: Colors.white)),
-                subtitle: const Text('Muncul di tab Hasil Gambar',
-                    style: TextStyle(color: Colors.white38, fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _saveAsImages(pathsToSave: pathsToSave);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _saveAsImages({List<String>? pathsToSave}) async {
-    final paths = pathsToSave ?? _currentPaths;
-    setState(() => _isProcessing = true);
-
-    try {
-      await _fileService.ensurePublicStorageAccess();
-      final photoDir = Directory('/storage/emulated/0/Download/DocScanner/Foto');
-      if (!await photoDir.exists()) await photoDir.create(recursive: true);
-
-      int totalBytes = 0;
-      for (int i = 0; i < paths.length; i++) {
-        final compressedPath = await _imageService.compressForOutput(
-          paths[i],
-          maxDimension: _settings.compressionLevel.maxDimension,
-          quality: _settings.compressionLevel.quality,
-        );
-        final ext = p.extension(compressedPath).isNotEmpty ? p.extension(compressedPath) : '.jpg';
-        final fileName = 'IMG_${DateTime.now().millisecondsSinceEpoch}_$i$ext';
-        final destFile = await File(compressedPath).copy(p.join(photoDir.path, fileName));
-        totalBytes += await destFile.length();
-      }
-
-      if (!mounted) return;
-      setState(() => _isProcessing = false);
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-              '${paths.length} gambar berhasil disimpan (${_fileService.formatBytes(totalBytes)})'),
-          backgroundColor: AppColors.secondary,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 1),
-        ),
-      );
-
-      Navigator.pushNamedAndRemoveUntil(
-          context, AppRoutes.home, (route) => false);
-    } catch (e) {
-      debugPrint('Save images error: $e');
-      if (mounted) {
-        setState(() => _isProcessing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal menyimpan gambar: $e'),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-    }
-  }
-
-  void _onGridReorder(int oldIndex, int newIndex) {
-    setState(() {
-      final item = _currentPaths.removeAt(oldIndex);
-      _currentPaths.insert(newIndex, item);
-      if (_pageIds != null) {
-        final id = _pageIds!.removeAt(oldIndex);
-        _pageIds!.insert(newIndex, id);
-      }
-    });
-    if (widget.documentId != null) _persistPageOrder();
-  }
-
-  /// Writes the current page order back into documents.json when editing an
-  /// already-saved document, so reordering persists the same way deletions
-  /// and cross-group moves already do — otherwise the new order only lives
-  /// in local state and reverts the next time the document is opened.
-  ///
-  /// Also regenerates the group's cover thumbnail when the reorder puts a
-  /// different page at position 1, since [ScanDocument.thumbnailPath] is
-  /// otherwise sticky (set once, never refreshed) and would keep showing
-  /// whatever page used to be first.
-  Future<void> _persistPageOrder() async {
-    if (_pageIds == null) return;
-    final documents = await _fileService.loadDocuments();
-    final docIndex = documents.indexWhere((d) => d.id == widget.documentId);
-    if (docIndex == -1) return;
-
-    final doc = documents[docIndex];
-    final previousFirstPageId = doc.pages.firstOrNull?.id;
-    final pageById = {for (final page in doc.pages) page.id: page};
-    doc.pages
-      ..clear()
-      ..addAll(_pageIds!.map((id) => pageById[id]!));
-    doc.updatedAt = DateTime.now();
-
-    final newFirstPage = doc.pages.firstOrNull;
-    if (newFirstPage != null && newFirstPage.id != previousFirstPageId) {
-      final oldThumbnail = doc.thumbnailPath;
-      doc.thumbnailPath =
-          await _imageService.generateThumbnail(newFirstPage.displayPath);
-      if (oldThumbnail != null) {
-        try {
-          final oldFile = File(oldThumbnail);
-          if (await oldFile.exists()) await oldFile.delete();
-        } catch (_) {}
-      }
+      return choice == 'discard';
     }
 
-    await _fileService.saveDocuments(documents);
-  }
-
-  void _onGridTap(int index) {
-    if (_isSelectMode) {
-      _toggleSelect(index);
-    } else {
-      setState(() {
-        _currentPageIndex = index;
-        _isGridMode = false;
-        _selectedFilter = 'Original';
-      });
-    }
-  }
-
-  void _toggleSelect(int index) {
-    setState(() {
-      if (_selectedIndices.contains(index)) {
-        _selectedIndices.remove(index);
-        if (_selectedIndices.isEmpty) _isSelectMode = false;
-      } else {
-        _selectedIndices.add(index);
-      }
-    });
-  }
-
-  void _selectAll() {
-    setState(() {
-      if (_selectedIndices.length == _currentPaths.length) {
-        _selectedIndices.clear();
-        _isSelectMode = false;
-      } else {
-        _selectedIndices.clear();
-        _selectedIndices.addAll(List.generate(_currentPaths.length, (i) => i));
-      }
-    });
-  }
-
-  void _enterSelectMode(int index) {
-    setState(() {
-      _isSelectMode = true;
-      _selectedIndices.clear();
-      _selectedIndices.add(index);
-    });
-  }
-
-  void _exitSelectMode() {
-    setState(() {
-      _isSelectMode = false;
-      _selectedIndices.clear();
-    });
-  }
-
-  /// Handles the back button (AppBar arrow and system back) for the whole
-  /// editor. Never pops silently: leaving the last single-page view or the
-  /// page grid always asks for confirmation first, so an accidental back
-  /// tap can't throw away scanned pages that haven't been saved yet.
-  Future<void> _handleBackPressed() async {
-    if (_isSelectMode) {
-      _exitSelectMode();
-      return;
-    }
-    if (!_isGridMode && _currentPaths.length > 1) {
-      setState(() => _isGridMode = true);
-      return;
-    }
-
-    // Viewing an already-saved document — nothing new was scanned here, and
-    // any deletions were already persisted immediately, so just leave.
-    if (widget.documentId != null) {
-      Navigator.pop(context);
-      return;
-    }
-
-    final confirmed = await showDialog<bool>(
+    final discard = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        backgroundColor: pal.sheet,
         shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-        title: const Text('Buang Hasil Scan?'),
+        title: Text(
+          'Keluar tanpa menyimpan?',
+          style: AppTheme.jakarta(
+            fontSize: 17,
+            fontWeight: FontWeight.w800,
+            color: pal.ink,
+          ),
+        ),
         content: Text(
-          _currentPaths.length > 1
-              ? '${_currentPaths.length} halaman yang sudah discan akan hilang kalau belum disimpan.'
-              : 'Halaman yang sudah discan akan hilang kalau belum disimpan.',
+          'Foto atau hasil pindaian baru ini belum disimpan ke kelompok mana pun.',
+          style: AppTheme.jakarta(
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            color: pal.body,
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Batal'),
+            child: Text(
+              'Lanjut Edit',
+              style: AppTheme.jakarta(
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+                color: pal.ink,
+              ),
+            ),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.crimson),
             child: const Text('Buang'),
           ),
         ],
       ),
     );
+    return discard == true;
+  }
 
-    if (confirmed == true && mounted) {
+  Future<void> _handleBackTap() async {
+    final allow = await _confirmExitIfNeeded();
+    if (allow && mounted) {
       Navigator.pop(context);
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
+  /// Opens the unified Save Destination Sheet:
+  /// 1. Save to Pustaka (New / Current Document Group)
+  /// 2. Save & Export (PDF -> Download/DocScanner/PDF, Foto -> Download/DocScanner/Foto)
+  /// 3. Append / Move into an Existing Document Group as new page(s)!
+  Future<void> _handleSaveTap() async {
+    if (_isSaving) return;
+    final allDocs = await _fileService.loadDocuments();
+    if (!mounted) return;
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) _handleBackPressed();
-      },
-      child: Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: _isSelectMode ? AppColors.accent2.withValues(alpha: 0.3) : AppColors.surfaceDark,
-        foregroundColor: Colors.white,
-        leading: IconButton(
-          icon: Icon(_isSelectMode ? Icons.close : Icons.arrow_back),
-          onPressed: _handleBackPressed,
-        ),
-        title: Text(
-          _isSelectMode
-              ? '${_selectedIndices.length} dipilih'
-              : _isGridMode
-                  ? 'Atur Urutan • ${_currentPaths.length} hal'
-                  : 'Edit • ${_currentPageIndex + 1}/${_currentPaths.length}',
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
-        actions: [
-          if (_isSelectMode) ...[
-            IconButton(
-              icon: const Icon(Icons.delete_outline_rounded),
-              onPressed: _selectedIndices.isEmpty ? null : _deleteSelectedPages,
-              tooltip: 'Hapus terpilih',
-            ),
-            TextButton(
-              onPressed: _selectAll,
-              child: Text(
-                _selectedIndices.length == _currentPaths.length ? 'Batal Semua' : 'Pilih Semua',
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+    final otherGroups = allDocs
+        .where((d) => d.id != _controller.documentId)
+        .toList(growable: false);
+    final nameCtrl = TextEditingController(text: _controller.documentName);
+    bool moveOnlyCurrentPage = false;
+
+    final selectedAction = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final pal = AppPalette.of(ctx);
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(ctx).viewInsets.bottom,
               ),
-            ),
-          ] else if (_isGridMode) ...[
-            IconButton(
-              icon: const Icon(Icons.checklist_rounded),
-              onPressed: () => _enterSelectMode(0),
-              tooltip: 'Pilih',
-            ),
-          ] else if (_currentPaths.length > 1) ...[
-            IconButton(
-              icon: const Icon(Icons.delete_outline_rounded),
-              onPressed: _deleteCurrentPage,
-              tooltip: 'Hapus halaman ini',
-            ),
-          ],
-        ],
-      ),
-      body: Column(
-        children: [
-          // ─── IMAGE PREVIEW (Grid or Single) ────────────────────
-          Expanded(
-            child: _isGridMode
-                ? ReorderableImageGrid(
-                    imagePaths: _currentPaths,
-                    selectedIndex: _currentPageIndex,
-                    onTap: _onGridTap,
-                    onReorder: _onGridReorder,
-                    isSelectMode: _isSelectMode,
-                    selectedIndices: _selectedIndices,
-                    onSelect: _toggleSelect,
-                    onLongPressItem: _showPageOptions,
-                  )
-                : Stack(
-                    children: [
-                      PageView.builder(
-                        itemCount: _currentPaths.length,
-                        controller: PageController(initialPage: _currentPageIndex),
-                        onPageChanged: (index) {
-                          setState(() {
-                            _currentPageIndex = index;
-                            _selectedFilter = 'Original';
-                          });
-                        },
-                        itemBuilder: (context, index) {
-                          return InteractiveViewer(
-                            maxScale: 4.0,
-                            child: Center(
-                              child: Image.file(
-                                File(_currentPaths[index]),
-                                fit: BoxFit.contain,
-                              ),
+              child: Container(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.84,
+                ),
+                decoration: BoxDecoration(
+                  color: pal.sheet,
+                  borderRadius:
+                      const BorderRadius.vertical(top: Radius.circular(28)),
+                  border: Border(top: BorderSide(color: pal.border)),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 38,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: pal.handle,
+                              borderRadius: BorderRadius.circular(999),
                             ),
-                          );
-                        },
-                      ),
-
-                      if (_isProcessing)
-                        const Center(
-                          child: CircularProgressIndicator(color: AppColors.secondary),
-                        ),
-
-                      // Page indicators
-                      if (_currentPaths.length > 1)
-                        Positioned(
-                          bottom: 12,
-                          left: 0,
-                          right: 0,
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: List.generate(_currentPaths.length, (i) {
-                              return AnimatedContainer(
-                                duration: const Duration(milliseconds: 200),
-                                margin: const EdgeInsets.symmetric(horizontal: 3),
-                                width: i == _currentPageIndex ? 24 : 8,
-                                height: 8,
-                                decoration: BoxDecoration(
-                                  color: i == _currentPageIndex
-                                      ? AppColors.secondary
-                                      : Colors.white30,
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                              );
-                            }),
                           ),
                         ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _controller.isNewScanSession
+                                        ? 'Simpan Foto / Pindaian'
+                                        : 'Simpan & Kelola Kelompok',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: pal.ink,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${_controller.pageCount} halaman di sesi ini',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: pal.body,
+                                      tabular: true,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () => Navigator.pop(ctx),
+                              icon: Icon(LucideIcons.x, color: pal.ink, size: 19),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        TextField(
+                          controller: nameCtrl,
+                          style: AppTheme.jakarta(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: pal.ink,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: 'Nama Kelompok Dokumen',
+                            hintText: 'Masukkan nama kelompok',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 50,
+                                child: OutlinedButton.icon(
+                                  onPressed: () => Navigator.pop(ctx, {
+                                    'mode': 'save_only',
+                                    'name': nameCtrl.text.trim(),
+                                  }),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: pal.ink,
+                                    backgroundColor: pal.surface,
+                                    side: BorderSide(
+                                      color: pal.border,
+                                      width: 1.5,
+                                    ),
+                                  ),
+                                  icon: Icon(
+                                    LucideIcons.check,
+                                    size: 17,
+                                    color: pal.sage,
+                                  ),
+                                  label: Text(
+                                    'Simpan Saja',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: pal.ink,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: SizedBox(
+                                height: 50,
+                                child: FilledButton.icon(
+                                  onPressed: () => Navigator.pop(ctx, {
+                                    'mode': 'save_and_export',
+                                    'name': nameCtrl.text.trim(),
+                                  }),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: pal.accent,
+                                    foregroundColor: Colors.white,
+                                  ),
+                                  icon: const Icon(
+                                    LucideIcons.download,
+                                    size: 17,
+                                  ),
+                                  label: Text(
+                                    'Simpan & Ekspor',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        if (_controller.pageCount > 1) ...[
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 46,
+                            child: OutlinedButton.icon(
+                              onPressed: () => Navigator.pop(ctx, {
+                                'mode': 'extract_single_page',
+                              }),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: pal.ink,
+                                backgroundColor: pal.surface,
+                                side: BorderSide(color: pal.border),
+                              ),
+                              icon: Icon(
+                                LucideIcons.folderOutput,
+                                size: 17,
+                                color: pal.accent,
+                              ),
+                              label: Text(
+                                'Keluarkan Hal ${_controller.currentIndex + 1} Jadi Kelompok Baru',
+                                style: AppTheme.jakarta(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: pal.ink,
+                                  tabular: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (otherGroups.isNotEmpty) ...[
+                          const SizedBox(height: 20),
+                          Divider(color: pal.border, height: 1),
+                          const SizedBox(height: 14),
+                          Row(
+                            children: [
+                              Icon(
+                                LucideIcons.folderInput,
+                                size: 17,
+                                color: pal.sage,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Tambahkan ke Kelompok Lain (Jadi Halaman Baru)',
+                                  style: AppTheme.jakarta(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: pal.ink,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Pilih kelompok di bawah agar foto ini masuk sebagai halaman baru di kelompok tersebut.',
+                            style: AppTheme.jakarta(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: pal.body,
+                            ),
+                          ),
+                          if (_controller.pageCount > 1) ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                ChoiceChip(
+                                  label: Text(
+                                    'Semua halaman (${_controller.pageCount})',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: !moveOnlyCurrentPage
+                                          ? Colors.white
+                                          : pal.ink,
+                                      tabular: true,
+                                    ),
+                                  ),
+                                  selected: !moveOnlyCurrentPage,
+                                  selectedColor: pal.sage,
+                                  backgroundColor: pal.surface,
+                                  onSelected: (_) => setSheetState(
+                                    () => moveOnlyCurrentPage = false,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                ChoiceChip(
+                                  label: Text(
+                                    'Hanya Hal ${_controller.currentIndex + 1}',
+                                    style: AppTheme.jakarta(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: moveOnlyCurrentPage
+                                          ? Colors.white
+                                          : pal.ink,
+                                      tabular: true,
+                                    ),
+                                  ),
+                                  selected: moveOnlyCurrentPage,
+                                  selectedColor: pal.sage,
+                                  backgroundColor: pal.surface,
+                                  onSelected: (_) => setSheetState(
+                                    () => moveOnlyCurrentPage = true,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 240),
+                            child: ListView.separated(
+                              shrinkWrap: true,
+                              itemCount: otherGroups.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (_, idx) {
+                                final group = otherGroups[idx];
+                                final thumbPath = group.displayThumbnail;
+                                return Material(
+                                  color: pal.surface,
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(16),
+                                    onTap: () => Navigator.pop(ctx, {
+                                      'mode': 'append_to_group',
+                                      'targetId': group.id,
+                                      'targetName': group.name,
+                                      'onlyCurrentPage': moveOnlyCurrentPage,
+                                    }),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: pal.border),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          ClipRRect(
+                                            borderRadius:
+                                                BorderRadius.circular(8),
+                                            child: SizedBox(
+                                              width: 40,
+                                              height: 48,
+                                              child: thumbPath != null
+                                                  ? Image.file(
+                                                      File(thumbPath),
+                                                      fit: BoxFit.cover,
+                                                      cacheWidth: 120,
+                                                    )
+                                                  : Container(
+                                                      color: pal.tray,
+                                                      child: Icon(
+                                                        LucideIcons.fileText,
+                                                        size: 18,
+                                                        color: pal.mute,
+                                                      ),
+                                                    ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  group.name,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: AppTheme.jakarta(
+                                                    fontSize: 13.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: pal.ink,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  '${group.pageCount} halaman saat ini',
+                                                  style: AppTheme.jakarta(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w500,
+                                                    color: pal.body,
+                                                    tabular: true,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          Icon(
+                                            LucideIcons.plus,
+                                            size: 18,
+                                            color: pal.sage,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    if (selectedAction == null || !mounted) return;
+    final mode = selectedAction['mode'] as String;
+
+    setState(() => _isSaving = true);
+    try {
+      if (mode == 'extract_single_page') {
+        setState(() => _isSaving = false);
+        await _promptExtractCurrentPage();
+        return;
+      }
+      if (mode == 'append_to_group') {
+        final targetId = selectedAction['targetId'] as String;
+        final targetName = selectedAction['targetName'] as String;
+        final onlyCurrent =
+            (selectedAction['onlyCurrentPage'] as bool?) ?? false;
+        final movedAll = !(onlyCurrent && _controller.pageCount > 1);
+
+        final updatedGroup = await _controller.savePagesIntoExistingGroup(
+          targetDocumentId: targetId,
+          onlyCurrentPage: onlyCurrent,
+        );
+        if (!mounted) return;
+        setState(() => _isSaving = false);
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.sage,
+            content: Text(
+              'Berhasil ditambahkan ke "$targetName" (${updatedGroup.pageCount} halaman)',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+        if (movedAll && mounted) {
+          Navigator.pop(context, updatedGroup);
+        }
+        return;
+      }
+
+      final newName = (selectedAction['name'] as String?) ?? '';
+      if (newName.isNotEmpty) {
+        _controller.setDocumentMetadata(name: newName);
+      }
+
+      final persisted = await _controller.persistToLibrary();
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+
+      if (mode == 'save_only') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.sage,
+            content: Text(
+              'Tersimpan di Pustaka: "${persisted.name}"',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+        Navigator.pop(context, persisted);
+        return;
+      }
+
+      if (mode == 'save_and_export') {
+        final exported = await showExportDocumentSheet(
+          context,
+          pages: _controller.pages,
+          initialTitle: persisted.name,
+          persistedDocument: persisted,
+        );
+        if (exported == true && mounted) {
+          Navigator.pop(context, persisted);
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.crimson,
+          content: Text(
+            'Gagal menyimpan: $e',
+            style: const TextStyle(color: Colors.white),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _promptExtractCurrentPage() async {
+    if (_controller.pageCount <= 1) return;
+    final pal = AppPalette.of(context);
+    final pageNo = _controller.currentIndex + 1;
+    final ctrl = TextEditingController(
+      text: '${_controller.documentName}_Hal$pageNo',
+    );
+    final confirmedName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: pal.sheet,
+        shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
+        title: Text(
+          'Keluarkan Hal $pageNo Jadi Kelompok Baru',
+          style: AppTheme.jakarta(
+            fontSize: 16.5,
+            fontWeight: FontWeight.w800,
+            color: pal.ink,
+          ),
+        ),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: AppTheme.jakarta(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: pal.ink,
+          ),
+          decoration: const InputDecoration(
+            labelText: 'Nama Kelompok Baru',
+            hintText: 'Masukkan nama kelompok baru',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Batal'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            style: FilledButton.styleFrom(backgroundColor: pal.accent),
+            icon: const Icon(LucideIcons.folderOutput, size: 16),
+            label: const Text('Keluarkan'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmedName == null || confirmedName.isEmpty || !mounted) return;
+    setState(() => _isSaving = true);
+    try {
+      final newDoc =
+          await _controller.extractCurrentPageToNewGroup(confirmedName);
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      if (newDoc != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.sage,
+            content: Text(
+              'Halaman dikeluarkan ke kelompok baru "${newDoc.name}"',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.crimson,
+          content: Text(
+            'Gagal mengeluarkan halaman: $e',
+            style: const TextStyle(color: Colors.white),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openCropScreen() async {
+    final page = _controller.currentPage;
+    final result = await Navigator.push<CropScreenResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => CropScreen(
+          imagePath: page.recipe.sourcePath,
+          initialQuad: page.recipe.cropQuad,
+          initialRotationQuarters: page.recipe.rotationQuarters,
+        ),
+      ),
+    );
+    if (result != null && mounted) {
+      _controller.applyCropResult(result);
+    }
+  }
+
+  Future<void> _openInspector(InspectorTab tab) async {
+    final page = _controller.currentPage;
+    final result = await Navigator.push<InspectorResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => InspectorScreen(
+          recipe: page.recipe,
+          initialOcr: page.cachedOcr,
+          initialTab: tab,
+        ),
+      ),
+    );
+    if (result != null && mounted) {
+      _controller.applyInspectorResult(result);
+    }
+  }
+
+  Future<void> _handleDeleteCurrentPage() async {
+    final pal = AppPalette.of(context);
+    if (_controller.pageCount <= 1) {
+      final confirmLast = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: pal.sheet,
+          shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
+          title: Text(
+            'Hapus halaman terakhir?',
+            style: AppTheme.jakarta(
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+              color: pal.ink,
+            ),
+          ),
+          content: Text(
+            'Ini satu-satunya halaman di sesi editor. Menghapusnya akan menutup editor.',
+            style: AppTheme.jakarta(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: pal.body,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: FilledButton.styleFrom(backgroundColor: AppColors.crimson),
+              child: const Text('Tutup Editor'),
+            ),
+          ],
+        ),
+      );
+      if (confirmLast == true && mounted) {
+        Navigator.pop(context);
+      }
+      return;
+    }
+
+    _controller.deletePageAt(_controller.currentIndex);
+  }
+
+  Future<void> _showAppendPagesSheet() async {
+    final pal = AppPalette.of(context);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: pal.sheet,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: pal.handle,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Tambah Halaman ke Kelompok Ini',
+                style: AppTheme.jakarta(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w800,
+                  color: pal.ink,
+                ),
+              ),
+              const SizedBox(height: 12),
+              _EditorSheetTile(
+                pal: pal,
+                icon: LucideIcons.scanLine,
+                iconColor: pal.accent,
+                title: 'Scan Kamera Baru',
+                subtitle: 'Deteksi tepi dokumen otomatis',
+                onTap: () => Navigator.pop(ctx, 'scan'),
+              ),
+              const SizedBox(height: 8),
+              _EditorSheetTile(
+                pal: pal,
+                icon: LucideIcons.imagePlus,
+                iconColor: pal.sage,
+                title: 'Impor dari Galeri Foto',
+                subtitle: 'Pilih satu atau beberapa foto',
+                onTap: () => Navigator.pop(ctx, 'gallery'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (!mounted || action == null) return;
+    if (action == 'scan') {
+      try {
+        final paths = await _scannerChannel.scanDocument();
+        if (paths.isNotEmpty && mounted) {
+          _controller.appendImagePaths(paths);
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: AppColors.crimson,
+              content: Text('Gagal memindai halaman tambahan: $e'),
+            ),
+          );
+        }
+      }
+    } else if (action == 'gallery') {
+      try {
+        final picked = await _imagePicker.pickMultiImage();
+        if (picked.isNotEmpty && mounted) {
+          _controller.appendImagePaths(picked.map((x) => x.path).toList());
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: AppColors.crimson,
+              content: Text('Gagal mengimpor foto: $e'),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  Future<void> _showPageGridOverview() async {
+    final pal = AppPalette.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pal.sheet,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.62,
+        minChildSize: 0.4,
+        maxChildSize: 0.88,
+        expand: false,
+        builder: (_, scrollCtrl) => AnimatedBuilder(
+          animation: _controller,
+          builder: (context, _) {
+            final pages = _controller.pages;
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+              child: Column(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: pal.handle,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Semua Halaman (${pages.length})',
+                          style: AppTheme.jakarta(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                            color: pal.ink,
+                            tabular: true,
+                          ),
+                        ),
+                      ),
+                      if (pages.length > 1)
+                        TextButton.icon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _promptExtractCurrentPage();
+                          },
+                          icon: Icon(
+                            LucideIcons.folderOutput,
+                            size: 15,
+                            color: pal.sageSoftText,
+                          ),
+                          label: Text(
+                            'Pisahkan Hal ${_controller.currentIndex + 1}',
+                            style: AppTheme.jakarta(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: pal.sageSoftText,
+                              tabular: true,
+                            ),
+                          ),
+                        ),
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _showAppendPagesSheet();
+                        },
+                        icon: Icon(
+                          LucideIcons.plus,
+                          size: 16,
+                          color: pal.accent,
+                        ),
+                        label: Text(
+                          'Tambah',
+                          style: AppTheme.jakarta(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: pal.accent,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
-          ),
-
-          // ─── TOOLS BAR ────────────────────────
-          if (!_isGridMode)
-            Container(
-              color: AppColors.surfaceDark,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  if (!widget.fromScan) ...[
-                    _ToolButton(
-                      icon: Icons.rotate_right_rounded,
-                      label: 'Rotate',
-                      onTap: _rotateCurrentPage,
-                    ),
-                    _ToolButton(
-                      icon: Icons.crop_rounded,
-                      label: 'Crop',
-                      onTap: () {
-                        Navigator.pushNamed(
-                          context,
-                          AppRoutes.crop,
-                          arguments: _currentPaths[_currentPageIndex],
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: GridView.builder(
+                      controller: scrollCtrl,
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 3,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        childAspectRatio: 0.72,
+                      ),
+                      itemCount: pages.length,
+                      itemBuilder: (_, idx) {
+                        final page = pages[idx];
+                        final isSelected = idx == _controller.currentIndex;
+                        final memThumb = _controller.filmstripBytesFor(page);
+                        return GestureDetector(
+                          onTap: () {
+                            _resetZoom();
+                            _controller.selectPage(idx);
+                            Navigator.pop(ctx);
+                          },
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: pal.tray,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: isSelected ? pal.accent : pal.border,
+                                width: isSelected ? 2.2 : 1,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                _buildThumbWidget(page, memThumb, pal),
+                                Positioned(
+                                  left: 8,
+                                  bottom: 8,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black.withValues(alpha: 0.72),
+                                      borderRadius: BorderRadius.circular(99),
+                                    ),
+                                    child: Text(
+                                      'Hal ${idx + 1}',
+                                      style: AppTheme.jakarta(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.white,
+                                        tabular: true,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                if (pages.length > 1)
+                                  Positioned(
+                                    top: 4,
+                                    right: 4,
+                                    child: IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () =>
+                                          _controller.deletePageAt(idx),
+                                      icon: Container(
+                                        padding: const EdgeInsets.all(5),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black
+                                              .withValues(alpha: 0.65),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: const Icon(
+                                          LucideIcons.trash2,
+                                          size: 13,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
                         );
                       },
                     ),
-                  ],
-                  _ToolButton(
-                    icon: Icons.draw_rounded,
-                    label: 'Tanda Tangan',
-                    onTap: () async {
-                      final result = await Navigator.pushNamed(
-                        context,
-                        AppRoutes.signatureGallery,
-                        arguments: _currentPaths[_currentPageIndex],
-                      );
-                      if (result != null && result is String) {
-                        setState(() {
-                          _currentPaths[_currentPageIndex] = result;
-                        });
-                      }
-                    },
-                  ),
-                  _ToolButton(
-                    icon: Icons.text_fields_rounded,
-                    label: 'Ekstrak Teks',
-                    onTap: () => _extractText(_currentPageIndex),
                   ),
                 ],
               ),
-            ),
+            );
+          },
+        ),
+      ),
+    );
+  }
 
-          // ─── FILTER BAR (only in single view, hidden for scan results
-          // since Google's scanner already handled crop/filter/clean) ───
-          if (!_isGridMode && !widget.fromScan)
-            Container(
-              color: AppColors.surfaceDark,
-              child: FilterChipBar(
-                filters: _filters,
-                selectedFilter: _selectedFilter,
-                onFilterSelected: _applyFilter,
-              ),
-            ),
+  @override
+  Widget build(BuildContext context) {
+    final pal = AppPalette.of(context);
 
-          // ─── BOTTOM ACTIONS ───────────────────
-          Container(
-            padding: EdgeInsets.only(
-              left: 16,
-              right: 16,
-              top: 12,
-              bottom: MediaQuery.of(context).padding.bottom + 12,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        await _handleBackTap();
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: pal.systemOverlay,
+        child: Scaffold(
+          backgroundColor: pal.canvas,
+          body: SafeArea(
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, _) {
+                return Column(
+                  children: [
+                    _buildTopBar(pal),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+                        child: RepaintBoundary(
+                          child: _buildPreviewCanvas(pal),
+                        ),
+                      ),
+                    ),
+                    _buildPageFilmstrip(pal),
+                    AnimatedSize(
+                      duration: _animDuration(context, 180),
+                      curve: Curves.easeOutCubic,
+                      child: _showFilterPanel
+                          ? Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 6, 14, 8),
+                              child: _buildFilterPanel(pal),
+                            )
+                          : const SizedBox(height: 8),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                      child: _buildBottomToolDock(pal),
+                    ),
+                  ],
+                );
+              },
             ),
-            color: AppColors.surfaceDark,
-            child: SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: _isProcessing ? null : _showSaveOptions,
-                icon: const Icon(Icons.save_rounded, size: 20),
-                label: const Text('Simpan'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.secondary,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(AppPalette pal) {
+    final index = _controller.currentIndex;
+    final total = _controller.pageCount;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: SizedBox(
+        height: 48,
+        child: Row(
+          children: [
+            SizedBox(
+              width: 48,
+              height: 48,
+              child: IconButton(
+                tooltip: 'Kembali',
+                onPressed: _handleBackTap,
+                icon: Icon(
+                  LucideIcons.arrowLeft,
+                  color: pal.ink,
+                  size: 21,
                 ),
               ),
             ),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Semantics(
+                  button: true,
+                  label: 'Halaman ${index + 1} dari $total',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: _showPageGridOverview,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: 1.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pal.surface,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: pal.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  'Hal ${index + 1} dari $total',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTheme.jakarta(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: pal.ink,
+                                    tabular: true,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                LucideIcons.chevronDown,
+                                size: 14,
+                                color: pal.body,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(
+              width: 44,
+              height: 48,
+              child: IconButton(
+                tooltip: 'Urungkan',
+                onPressed: _controller.canUndo ? _controller.undo : null,
+                icon: Opacity(
+                  opacity: _controller.canUndo ? 1.0 : 0.32,
+                  child: Icon(
+                    LucideIcons.undo2,
+                    color: pal.ink,
+                    size: 19,
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(
+              width: 44,
+              height: 48,
+              child: IconButton(
+                tooltip: 'Ulangi',
+                onPressed: _controller.canRedo ? _controller.redo : null,
+                icon: Opacity(
+                  opacity: _controller.canRedo ? 1.0 : 0.32,
+                  child: Icon(
+                    LucideIcons.redo2,
+                    color: pal.ink,
+                    size: 19,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Semantics(
+              button: true,
+              label: 'Simpan',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _isSaving ? null : _handleSaveTap,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  child: Center(
+                    child: Container(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      decoration: BoxDecoration(
+                        color: pal.accent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      alignment: Alignment.center,
+                      child: _isSaving
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Text(
+                              'Simpan',
+                              style: AppTheme.jakarta(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreviewCanvas(AppPalette pal) {
+    final afterBytes = _controller.filteredPreviewBytes;
+    final beforeBytes = _controller.originalPreviewBytes;
+    final recipe = _controller.currentRecipe;
+    final activeFilterLabel = recipe.filter.uiLabel;
+    final hasFilterDelta = recipe.filter != DocumentFilter.original ||
+        recipe.brightness != 0.0 ||
+        recipe.contrast != 1.0;
+
+    // Fast lightweight placeholder during route entrance (uses pre-cached 360px thumbnail, NEVER full 12MP file!)
+    if (afterBytes == null) {
+      final page = _controller.currentPage;
+      final fastThumbPath = page.thumbnailPath ?? page.recipe.sourcePath;
+      final hasThumb = File(fastThumbPath).existsSync();
+
+      return Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: BoxDecoration(
+          color: pal.previewBackdrop,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: pal.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            if (hasThumb)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Image.file(
+                  File(fastThumbPath),
+                  fit: BoxFit.contain,
+                  cacheWidth: 540,
+                  filterQuality: FilterQuality.medium,
+                ),
+              ),
+            Positioned(
+              bottom: 12,
+              right: 12,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: pal.surface.withValues(alpha: 0.94),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: pal.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: pal.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Menyiapkan HD',
+                      style: AppTheme.jakarta(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: pal.ink,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final showSplit =
+        _controller.compareModeEnabled && hasFilterDelta && beforeBytes != null;
+    if (showSplit && _currentZoom > 1.01) {
+      _zoomController.value = Matrix4.identity();
+      _currentZoom = 1.0;
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth;
+        final maxH = constraints.maxHeight;
+        final splitX = (maxW * _splitRatio).clamp(0.0, maxW);
+
+        return GestureDetector(
+          onDoubleTap: () {
+            if (_currentZoom > 1.05) {
+              _resetZoom();
+            } else if (hasFilterDelta) {
+              _controller.setCompareMode(!_controller.compareModeEnabled);
+            }
+          },
+          child: Container(
+            width: maxW,
+            height: maxH,
+            decoration: BoxDecoration(
+              color: pal.previewBackdrop,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: pal.border),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (showSplit)
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Image.memory(
+                      afterBytes,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                    ),
+                  )
+                else
+                  InteractiveViewer(
+                    transformationController: _zoomController,
+                    minScale: 1.0,
+                    maxScale: 4.0,
+                    panEnabled: _currentZoom > 1.02,
+                    onInteractionUpdate: (_) {
+                      final scale = _zoomController.value.getMaxScaleOnAxis();
+                      if ((scale - _currentZoom).abs() > 0.04) {
+                        setState(() => _currentZoom = scale);
+                      }
+                    },
+                    onInteractionEnd: (_) {
+                      final scale = _zoomController.value.getMaxScaleOnAxis();
+                      if (scale <= 1.03 && _currentZoom != 1.0) {
+                        _resetZoom();
+                      } else if (scale != _currentZoom) {
+                        setState(() => _currentZoom = scale);
+                      }
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Image.memory(
+                        afterBytes,
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                      ),
+                    ),
+                  ),
+
+                if (showSplit)
+                  ClipRect(
+                    clipper: _LeftSplitClipper(splitFraction: _splitRatio),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Image.memory(
+                        beforeBytes,
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                      ),
+                    ),
+                  ),
+
+                if (showSplit)
+                  Positioned(
+                    top: 12,
+                    left: 12,
+                    child: _CanvasBadgePill(pal: pal, label: 'Sebelum'),
+                  )
+                else if (_currentZoom > 1.05)
+                  Positioned(
+                    top: 10,
+                    left: 10,
+                    child: GestureDetector(
+                      onTap: _resetZoom,
+                      child: _CanvasBadgePill(
+                        pal: pal,
+                        label: '${_currentZoom.toStringAsFixed(1)}x · Reset',
+                        icon: LucideIcons.zoomIn,
+                        active: true,
+                      ),
+                    ),
+                  ),
+
+                if (hasFilterDelta)
+                  Positioned(
+                    top: 10,
+                    right: 10,
+                    child: GestureDetector(
+                      onTap: () => _controller
+                          .setCompareMode(!_controller.compareModeEnabled),
+                      child: _CanvasBadgePill(
+                        pal: pal,
+                        label: _controller.compareModeEnabled
+                            ? '$activeFilterLabel · Tutup Banding'
+                            : '$activeFilterLabel · Bandingkan',
+                        icon: LucideIcons.columns2,
+                        active: _controller.compareModeEnabled,
+                      ),
+                    ),
+                  ),
+
+                if (showSplit) ...[
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    left: (splitX - 1).clamp(0.0, maxW - 2),
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 2,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: (maxH / 2) - 24,
+                    left: (splitX - 24).clamp(0.0, maxW - 48),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onHorizontalDragUpdate: (details) {
+                        final next = ((splitX + details.delta.dx) / maxW)
+                            .clamp(0.04, 0.96);
+                        setState(() {
+                          _splitRatio = next;
+                        });
+                      },
+                      child: SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: Center(
+                          child: Container(
+                            width: 46,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: AppColors.hair),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Color(0x40000000),
+                                  blurRadius: 10,
+                                  offset: Offset(0, 3),
+                                ),
+                              ],
+                            ),
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  LucideIcons.chevronLeft,
+                                  size: 14,
+                                  color: AppColors.ink,
+                                ),
+                                Icon(
+                                  LucideIcons.chevronRight,
+                                  size: 14,
+                                  color: AppColors.ink,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+
+                if (_controller.isRenderingPreview)
+                  Positioned(
+                    bottom: 12,
+                    right: 12,
+                    child: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: pal.accent,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPageFilmstrip(AppPalette pal) {
+    final pages = _controller.pages;
+    return SizedBox(
+      height: 64,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            Expanded(
+              child: ReorderableListView.builder(
+                scrollDirection: Axis.horizontal,
+                buildDefaultDragHandles: true,
+                proxyDecorator: (child, _, _) => Material(
+                  color: Colors.transparent,
+                  child: child,
+                ),
+                onReorderItem: _controller.reorderPagesTarget,
+                itemCount: pages.length,
+                itemBuilder: (context, idx) {
+                  final page = pages[idx];
+                  final isActive = idx == _controller.currentIndex;
+                  final memThumb = _controller.filmstripBytesFor(page);
+                  return Padding(
+                    key: ValueKey('filmstrip_${page.id}'),
+                    padding: const EdgeInsets.only(right: 8, top: 4, bottom: 4),
+                    child: GestureDetector(
+                      onTap: () {
+                        _resetZoom();
+                        _controller.selectPage(idx);
+                      },
+                      child: AnimatedOpacity(
+                        duration: _animDuration(context, 140),
+                        opacity: isActive ? 1.0 : 0.62,
+                        child: Container(
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            color: pal.canvas,
+                            borderRadius: BorderRadius.circular(9),
+                            border: Border.all(
+                              color: isActive ? pal.accent : pal.border,
+                              width: isActive ? 2 : 1,
+                            ),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: SizedBox(
+                              width: 40,
+                              height: 52,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _buildThumbWidget(page, memThumb, pal),
+                                  Positioned(
+                                    right: 2,
+                                    bottom: 2,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 4,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color:
+                                            Colors.black.withValues(alpha: 0.75),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        '${idx + 1}',
+                                        style: AppTheme.jakarta(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                          tabular: true,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(width: 6),
+            Semantics(
+              button: true,
+              label: 'Tambah halaman baru',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _showAppendPagesSheet,
+                child: SizedBox(
+                  width: 48,
+                  height: 60,
+                  child: Center(
+                    child: CustomPaint(
+                      painter: _DashedRRectPainter(
+                        color: pal.mute,
+                        radius: 8,
+                      ),
+                      child: SizedBox(
+                        width: 40,
+                        height: 54,
+                        child: Center(
+                          child: Icon(
+                            LucideIcons.plus,
+                            size: 18,
+                            color: pal.ink,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (pages.length > 1) ...[
+              const SizedBox(width: 8),
+              Text(
+                'Seret untuk urutkan',
+                style: AppTheme.jakarta(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: pal.mute,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildThumbWidget(
+    ScanPage page,
+    Uint8List? memThumb,
+    AppPalette pal,
+  ) {
+    if (memThumb != null) {
+      return Image.memory(
+        memThumb,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
+    }
+    final displayFile = File(page.displayPath);
+    if (displayFile.existsSync()) {
+      return Image.file(
+        displayFile,
+        fit: BoxFit.cover,
+        cacheWidth: 140,
+        filterQuality: FilterQuality.low,
+      );
+    }
+    return Container(
+      color: pal.tray,
+      alignment: Alignment.center,
+      child: Icon(
+        LucideIcons.fileText,
+        size: 16,
+        color: pal.mute,
+      ),
+    );
+  }
+
+  Widget _buildFilterPanel(AppPalette pal) {
+    final activeFilter = _controller.currentRecipe.filter;
+    final thumbs = _controller.filterThumbnails;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      decoration: BoxDecoration(
+        color: pal.surface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: pal.border),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Filter',
+                style: AppTheme.jakarta(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: pal.ink,
+                ),
+              ),
+              const SizedBox(width: 10),
+              GestureDetector(
+                onTap: () => setState(
+                  () => _showFineAdjustments = !_showFineAdjustments,
+                ),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _showFineAdjustments
+                        ? pal.accent.withValues(alpha: 0.14)
+                        : pal.tray,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: _showFineAdjustments ? pal.accent : pal.border,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        LucideIcons.sunMedium,
+                        size: 12,
+                        color: _showFineAdjustments ? pal.accent : pal.body,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Cahaya',
+                        style: AppTheme.jakarta(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: _showFineAdjustments ? pal.accent : pal.body,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Terapkan ke semua',
+                  textAlign: TextAlign.end,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTheme.jakarta(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: pal.body,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                height: 28,
+                child: Switch.adaptive(
+                  value: _controller.applyFilterToAll,
+                  activeThumbColor: Colors.white,
+                  activeTrackColor: pal.sage,
+                  inactiveThumbColor: pal.mute,
+                  inactiveTrackColor: pal.track,
+                  onChanged: _controller.setApplyFilterToAll,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 82,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _filterOrder.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, idx) {
+                final filter = _filterOrder[idx];
+                final isSelected = filter == activeFilter;
+                final tileBytes = thumbs[filter];
+
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _controller.setFilter(filter),
+                  child: SizedBox(
+                    width: 66,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 58,
+                          height: 58,
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: isSelected ? pal.accent : pal.border,
+                              width: isSelected ? 2.2 : 1,
+                            ),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(11),
+                            child: tileBytes != null
+                                ? Image.memory(
+                                    tileBytes,
+                                    fit: BoxFit.cover,
+                                    gaplessPlayback: true,
+                                  )
+                                : Container(
+                                    color: pal.tray,
+                                    alignment: Alignment.center,
+                                    child: Icon(
+                                      _iconForFilter(filter),
+                                      size: 18,
+                                      color: isSelected ? pal.accent : pal.body,
+                                    ),
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          filter.uiLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: AppTheme.jakarta(
+                            fontSize: 10.5,
+                            fontWeight:
+                                isSelected ? FontWeight.w800 : FontWeight.w600,
+                            color: isSelected ? pal.ink : pal.body,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          if (_showFineAdjustments) ...[
+            const SizedBox(height: 10),
+            _buildFineAdjustmentSliders(pal),
+          ],
+        ],
+      ),
+    );
+  }
+
+  IconData _iconForFilter(DocumentFilter filter) {
+    switch (filter) {
+      case DocumentFilter.original:
+        return LucideIcons.image;
+      case DocumentFilter.bwPro:
+        return LucideIcons.contrast;
+      case DocumentFilter.magicColor:
+        return LucideIcons.wandSparkles;
+      case DocumentFilter.shadowRemoval:
+        return LucideIcons.sun;
+      case DocumentFilter.grayscale:
+        return LucideIcons.blend;
+    }
+  }
+
+  Widget _buildFineAdjustmentSliders(AppPalette pal) {
+    final recipe = _controller.currentRecipe;
+    final hasDelta = recipe.brightness != 0.0 || recipe.contrast != 1.0;
+
+    return Column(
+      children: [
+        Row(
+          children: [
+            Icon(LucideIcons.sun, size: 14, color: pal.body),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 68,
+              child: Text(
+                'Kecerahan',
+                style: AppTheme.jakarta(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: pal.ink,
+                ),
+              ),
+            ),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape:
+                      const RoundSliderThumbShape(enabledThumbRadius: 7),
+                  activeTrackColor: pal.sage,
+                  inactiveTrackColor: pal.track,
+                  thumbColor: pal.sage,
+                ),
+                child: Slider(
+                  value: recipe.brightness.clamp(-0.6, 0.6),
+                  min: -0.6,
+                  max: 0.6,
+                  onChangeStart: (_) => _controller.beginContinuousAdjustment(),
+                  onChanged: (v) =>
+                      _controller.updateBrightnessContrast(brightness: v),
+                  onChangeEnd: (_) => _controller.endContinuousAdjustment(),
+                ),
+              ),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            Icon(LucideIcons.contrast, size: 14, color: pal.body),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 68,
+              child: Text(
+                'Kontras',
+                style: AppTheme.jakarta(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: pal.ink,
+                ),
+              ),
+            ),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape:
+                      const RoundSliderThumbShape(enabledThumbRadius: 7),
+                  activeTrackColor: pal.sage,
+                  inactiveTrackColor: pal.track,
+                  thumbColor: pal.sage,
+                ),
+                child: Slider(
+                  value: recipe.contrast.clamp(0.6, 1.6),
+                  min: 0.6,
+                  max: 1.6,
+                  onChangeStart: (_) => _controller.beginContinuousAdjustment(),
+                  onChanged: (v) =>
+                      _controller.updateBrightnessContrast(contrast: v),
+                  onChangeEnd: (_) => _controller.endContinuousAdjustment(),
+                ),
+              ),
+            ),
+            if (hasDelta)
+              TextButton(
+                onPressed: _controller.resetBrightnessContrast,
+                child: Text(
+                  'Reset',
+                  style: AppTheme.jakarta(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: pal.amberLabel,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBottomToolDock(AppPalette pal) {
+    final hasSig = _controller.currentPage.hasSignatures;
+    final hasOcr = _controller.currentPage.cachedOcr != null &&
+        _controller.currentPage.cachedOcr!.fullText.trim().isNotEmpty;
+
+    return Container(
+      height: 64,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: pal.surface,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: pal.border),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.slidersHorizontal,
+            label: 'Filter',
+            isActive: _showFilterPanel,
+            onTap: () => setState(() => _showFilterPanel = !_showFilterPanel),
+          ),
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.crop,
+            label: 'Potong',
+            isActive: _controller.currentRecipe.cropQuad != null,
+            onTap: _openCropScreen,
+          ),
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.rotateCw,
+            label: 'Putar',
+            onTap: _controller.rotateClockwise,
+          ),
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.penTool,
+            label: 'TTD',
+            isActive: hasSig,
+            onTap: () => _openInspector(InspectorTab.sign),
+          ),
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.scanText,
+            label: 'OCR Teks',
+            isActive: hasOcr,
+            onTap: () => _openInspector(InspectorTab.ocr),
+          ),
+          _DockToolItem(
+            pal: pal,
+            icon: LucideIcons.trash2,
+            label: 'Hapus',
+            isDestructive: true,
+            onTap: _handleDeleteCurrentPage,
           ),
         ],
       ),
-    ),
     );
   }
 }
 
-class _ToolButton extends StatelessWidget {
+class _LeftSplitClipper extends CustomClipper<Rect> {
+  final double splitFraction;
+
+  const _LeftSplitClipper({required this.splitFraction});
+
+  @override
+  Rect getClip(Size size) {
+    return Rect.fromLTWH(
+      0,
+      0,
+      (size.width * splitFraction).clamp(0.0, size.width),
+      size.height,
+    );
+  }
+
+  @override
+  bool shouldReclip(covariant _LeftSplitClipper oldClipper) {
+    return oldClipper.splitFraction != splitFraction;
+  }
+}
+
+/// Lightweight high-contrast badge pill without GPU-heavy live BackdropFilter blur.
+class _CanvasBadgePill extends StatelessWidget {
+  final AppPalette pal;
+  final String label;
+  final IconData? icon;
+  final bool active;
+
+  const _CanvasBadgePill({
+    required this.pal,
+    required this.label,
+    this.icon,
+    this.active = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = active ? pal.accent : pal.surface.withValues(alpha: 0.92);
+    final fg = active ? Colors.white : pal.ink;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: active ? pal.accent : pal.border,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 13, color: fg),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            style: AppTheme.jakarta(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DockToolItem extends StatelessWidget {
+  final AppPalette pal;
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final bool isActive;
+  final bool isDestructive;
 
-  const _ToolButton({
+  const _DockToolItem({
+    required this.pal,
     required this.icon,
     required this.label,
+    required this.onTap,
+    this.isActive = false,
+    this.isDestructive = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final Color fg = isDestructive
+        ? pal.danger
+        : (isActive ? pal.accent : pal.ink);
+
+    return Expanded(
+      child: Semantics(
+        button: true,
+        label: label,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 54),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: isActive
+                        ? pal.accent.withValues(alpha: 0.14)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Icon(icon, size: 18, color: fg),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTheme.jakarta(
+                    fontSize: 10,
+                    fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EditorSheetTile extends StatelessWidget {
+  final AppPalette pal;
+  final IconData icon;
+  final Color iconColor;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  const _EditorSheetTile({
+    required this.pal,
+    required this.icon,
+    required this.iconColor,
+    required this.title,
+    required this.subtitle,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: Colors.white, size: 22),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: const TextStyle(color: Colors.white70, fontSize: 10),
-            ),
-          ],
+    return Material(
+      color: pal.surface,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: pal.border),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: iconColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(icon, color: iconColor, size: 20),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: AppTheme.jakarta(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: pal.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: AppTheme.jakarta(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: pal.body,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                LucideIcons.chevronRight,
+                size: 18,
+                color: pal.mute,
+              ),
+            ],
+          ),
         ),
       ),
     );
+  }
+}
+
+class _DashedRRectPainter extends CustomPainter {
+  final Color color;
+  final double radius;
+
+  const _DashedRRectPainter({
+    required this.color,
+    required this.radius,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.3;
+
+    final rrect = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      Radius.circular(radius),
+    );
+    final path = Path()..addRRect(rrect);
+    for (final metric in path.computeMetrics()) {
+      double dist = 0;
+      while (dist < metric.length) {
+        final end = (dist + 4.5).clamp(0.0, metric.length);
+        canvas.drawPath(metric.extractPath(dist, end), paint);
+        dist += 8.0;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRRectPainter oldDelegate) {
+    return oldDelegate.color != color || oldDelegate.radius != radius;
   }
 }

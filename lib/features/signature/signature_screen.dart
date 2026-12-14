@@ -1,37 +1,48 @@
-import 'dart:typed_data';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:signature/signature.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
+import 'package:signature/signature.dart';
 import '../../config/app_theme.dart';
+import '../../services/file_service.dart';
 
-/// E-Signature screen — draw signature, preview, and save as PNG
+/// Drawing pad modal for creating a transparent PNG signature with 4 ink colors and 1.0-4.0 px stroke width.
+/// Follows Light / Dark theme consistently while keeping the signing paper surface crisp white.
 class SignatureScreen extends StatefulWidget {
   final String? pdfPath;
+  final Color initialColor;
+  final double initialStrokeWidth;
 
-  const SignatureScreen({super.key, this.pdfPath});
+  const SignatureScreen({
+    super.key,
+    this.pdfPath,
+    this.initialColor = AppColors.penBlack,
+    this.initialStrokeWidth = 2.4,
+  });
 
   @override
   State<SignatureScreen> createState() => _SignatureScreenState();
 }
 
 class _SignatureScreenState extends State<SignatureScreen> {
-  late SignatureController _signatureController;
-  Color _penColor = Colors.black;
-  double _penWidth = 3.0;
-
-  final List<Color> _colorOptions = [
-    Colors.black,
-    AppColors.primary,
-    AppColors.accent2,
-    AppColors.secondary,
-    Colors.blue,
+  static const List<Color> _inkOptions = [
+    AppColors.penBlack,
+    AppColors.penBlue,
+    AppColors.penSage,
+    AppColors.penBrown,
   ];
+
+  late Color _penColor;
+  late double _penWidth;
+  late SignatureController _signatureController;
+  bool _isSaving = false;
 
   @override
   void initState() {
     super.initState();
+    _penColor = widget.initialColor;
+    _penWidth = widget.initialStrokeWidth.clamp(1.0, 4.0);
     _signatureController = SignatureController(
       penStrokeWidth: _penWidth,
       penColor: _penColor,
@@ -46,302 +57,298 @@ class _SignatureScreenState extends State<SignatureScreen> {
     super.dispose();
   }
 
-  void _changePenColor(Color color) {
-    setState(() {
-      _penColor = color;
-      _signatureController = SignatureController(
-        penStrokeWidth: _penWidth,
-        penColor: color,
-        exportBackgroundColor: Colors.transparent,
-        exportPenColor: color,
-        points: _signatureController.points,
-      );
-    });
-  }
+  void _rebuildController({Color? color, double? width}) {
+    final oldPoints = List<Point>.from(_signatureController.points);
+    final oldCtrl = _signatureController;
+    final nextColor = color ?? _penColor;
+    final nextWidth = (width ?? _penWidth).clamp(1.0, 4.0);
 
-  void _changePenWidth(double width) {
     setState(() {
-      _penWidth = width;
+      _penColor = nextColor;
+      _penWidth = nextWidth;
       _signatureController = SignatureController(
-        penStrokeWidth: width,
-        penColor: _penColor,
+        penStrokeWidth: nextWidth,
+        penColor: nextColor,
         exportBackgroundColor: Colors.transparent,
-        exportPenColor: _penColor,
-        points: _signatureController.points,
+        exportPenColor: nextColor,
+        points: oldPoints,
       );
     });
+    oldCtrl.dispose();
   }
 
   Future<void> _saveSignature() async {
     if (_signatureController.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Silakan tanda tangan terlebih dahulu')),
+        const SnackBar(content: Text('Gambar tanda tangan terlebih dahulu')),
       );
       return;
     }
 
-    final Uint8List? signatureBytes =
-        await _signatureController.toPngBytes(
-      height: 400,
-      width: 600,
-    );
+    setState(() => _isSaving = true);
+    try {
+      final Uint8List? bytes = await _signatureController.toPngBytes(
+        width: 720,
+        height: 360,
+      );
+      if (bytes == null) {
+        if (mounted) setState(() => _isSaving = false);
+        return;
+      }
 
-    if (signatureBytes == null) return;
+      final sigDir = await FileService().getSignaturesDirectory();
+      final filePath = p.join(
+        sigDir.path,
+        'signature_${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      await File(filePath).writeAsBytes(bytes);
 
-    // Save to permanent app directory (not temp)
-    final appDir = await getApplicationDocumentsDirectory();
-    final sigDir = Directory(p.join(appDir.path, 'DocScanner', 'signatures'));
-    if (!await sigDir.exists()) {
-      await sigDir.create(recursive: true);
+      if (!mounted) return;
+      Navigator.pop(context, filePath);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal menyimpan tanda tangan: $e'),
+          backgroundColor: AppColors.crimson,
+        ),
+      );
     }
-
-    final filePath = p.join(sigDir.path,
-        'signature_${DateTime.now().millisecondsSinceEpoch}.png');
-    await File(filePath).writeAsBytes(signatureBytes);
-
-    if (!mounted) return;
-
-
-    // Show preview dialog
-    _showPreviewDialog(filePath);
-  }
-
-  void _showPreviewDialog(String imagePath) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
-        title: Row(
-          children: [
-            const Icon(Icons.check_circle_rounded,
-                color: AppColors.secondary, size: 28),
-            const SizedBox(width: 10),
-            const Expanded(
-              child: Text('Tanda Tangan Tersimpan!',
-                  style: TextStyle(fontSize: 18)),
-            ),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // Preview signature
-            Container(
-              height: 150,
-              width: double.infinity,
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.grey[100],
-                borderRadius: BorderRadius.circular(AppRadius.md),
-                border: Border.all(color: Colors.grey[300]!),
-              ),
-              child: Image.file(
-                File(imagePath),
-                fit: BoxFit.contain,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Tersimpan di: DocScanner/signatures/',
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.grey[600],
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx); // Close dialog
-            },
-            child: const Text('Buat Lagi'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(ctx); // Close dialog
-              Navigator.pop(context, imagePath); // Return to previous screen
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.secondary,
-            ),
-            child: const Text('Selesai'),
-          ),
-        ],
-      ),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
+    final pal = AppPalette.of(context);
+    final widthLabel = _penWidth.toStringAsFixed(1).replaceAll('.', ',');
 
     return Scaffold(
+      backgroundColor: pal.canvas,
       appBar: AppBar(
-        title: const Text('Tanda Tangan'),
-        actions: [
-          TextButton(
-            onPressed: _saveSignature,
-            child: const Text(
-              'Simpan',
-              style: TextStyle(
-                color: AppColors.secondary,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
+        backgroundColor: pal.canvas,
+        foregroundColor: pal.ink,
+        leading: IconButton(
+          icon: Icon(LucideIcons.x, size: 20, color: pal.ink),
+          tooltip: 'Tutup',
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: Text(
+          'Buat Tanda Tangan',
+          style: AppTheme.jakarta(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: pal.ink,
           ),
-        ],
+        ),
       ),
-      body: Column(
-        children: [
-          const SizedBox(height: 16),
-
-          // ─── INSTRUCTION ────────────────────────
-          Text(
-            'Tanda tangan di area bawah',
-            style: theme.textTheme.bodyMedium,
-          ),
-          const SizedBox(height: 16),
-
-          // ─── SIGNATURE PAD ──────────────────────
-          Expanded(
-            child: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 20),
-              decoration: BoxDecoration(
-                color: isDark ? Colors.white : Colors.grey[50],
-                borderRadius: AppRadius.cardRadius,
-                border: Border.all(
-                  color: AppColors.primary.withValues(alpha: 0.3),
-                  width: 2,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Goreskan tanda tangan di atas kertas putih di bawah ini',
+                style: AppTheme.jakarta(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: pal.body,
                 ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.05),
-                    blurRadius: 10,
-                    offset: const Offset(0, 4),
+              ),
+              const SizedBox(height: 12),
+              // Signing paper stays crisp white so actual ink color previews accurately
+              Expanded(
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(color: pal.border, width: 1.5),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: 28,
+                        right: 28,
+                        bottom: 54,
+                        child: Container(
+                          height: 1,
+                          color: AppColors.hair,
+                        ),
+                      ),
+                      Signature(
+                        controller: _signatureController,
+                        backgroundColor: Colors.transparent,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: pal.surface,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: pal.border),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'Warna pena',
+                          style: AppTheme.jakarta(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: pal.ink,
+                          ),
+                        ),
+                        const Spacer(),
+                        ..._inkOptions.map((c) {
+                          final selected = c.toARGB32() == _penColor.toARGB32();
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => _rebuildController(color: c),
+                            child: SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: Center(
+                                child: Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: c,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: selected
+                                          ? pal.ink
+                                          : Colors.white.withValues(alpha: 0.5),
+                                      width: selected ? 2.5 : 1.2,
+                                    ),
+                                    boxShadow: selected
+                                        ? [
+                                            BoxShadow(
+                                              color: c.withValues(alpha: 0.40),
+                                              blurRadius: 0,
+                                              spreadRadius: 2,
+                                            ),
+                                          ]
+                                        : null,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Text(
+                          'Ketebalan',
+                          style: AppTheme.jakarta(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: pal.ink,
+                          ),
+                        ),
+                        Expanded(
+                          child: SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              activeTrackColor: pal.accent,
+                              thumbColor: pal.accent,
+                              inactiveTrackColor: pal.track,
+                            ),
+                            child: Slider(
+                              value: _penWidth,
+                              min: 1.0,
+                              max: 4.0,
+                              divisions: 30,
+                              onChanged: (v) => _rebuildController(
+                                width: double.parse(v.toStringAsFixed(1)),
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 48,
+                          child: Text(
+                            '$widthLabel px',
+                            textAlign: TextAlign.right,
+                            style: AppTheme.jakarta(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: pal.body,
+                              tabular: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  SizedBox(
+                    height: 52,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _signatureController.clear(),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: pal.ink,
+                        backgroundColor: pal.surface,
+                        side: BorderSide(color: pal.border, width: 1.5),
+                      ),
+                      icon: Icon(LucideIcons.eraser, size: 17, color: pal.ink),
+                      label: Text(
+                        'Ulangi',
+                        style: AppTheme.jakarta(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: pal.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: SizedBox(
+                      height: 52,
+                      child: FilledButton.icon(
+                        onPressed: _isSaving ? null : _saveSignature,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: pal.accent,
+                          foregroundColor: Colors.white,
+                        ),
+                        icon: _isSaving
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(LucideIcons.check, size: 18),
+                        label: Text(
+                          'Simpan Tanda Tangan',
+                          style: AppTheme.jakarta(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),
-              child: ClipRRect(
-                borderRadius: AppRadius.cardRadius,
-                child: Signature(
-                  controller: _signatureController,
-                  backgroundColor: Colors.white,
-                ),
-              ),
-            ),
+            ],
           ),
-
-          const SizedBox(height: 16),
-
-          // ─── PEN CONTROLS ───────────────────────
-          Container(
-            margin: const EdgeInsets.symmetric(horizontal: 20),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: theme.cardTheme.color,
-              borderRadius: AppRadius.cardRadius,
-            ),
-            child: Column(
-              children: [
-                // Color picker
-                Row(
-                  children: [
-                    Text('Warna:', style: theme.textTheme.labelLarge),
-                    const SizedBox(width: 12),
-                    ..._colorOptions.map((color) {
-                      final isSelected = color == _penColor;
-                      return GestureDetector(
-                        onTap: () => _changePenColor(color),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          width: isSelected ? 34 : 28,
-                          height: isSelected ? 34 : 28,
-                          margin: const EdgeInsets.symmetric(horizontal: 4),
-                          decoration: BoxDecoration(
-                            color: color,
-                            shape: BoxShape.circle,
-                            border: isSelected
-                                ? Border.all(color: Colors.white, width: 3)
-                                : null,
-                            boxShadow: isSelected
-                                ? [
-                                    BoxShadow(
-                                      color: color.withValues(alpha: 0.5),
-                                      blurRadius: 8,
-                                    ),
-                                  ]
-                                : null,
-                          ),
-                        ),
-                      );
-                    }),
-                  ],
-                ),
-
-                const SizedBox(height: 12),
-
-                // Pen width slider
-                Row(
-                  children: [
-                    Text('Tebal:', style: theme.textTheme.labelLarge),
-                    Expanded(
-                      child: Slider(
-                        value: _penWidth,
-                        min: 1,
-                        max: 8,
-                        divisions: 7,
-                        activeColor: AppColors.primary,
-                        onChanged: _changePenWidth,
-                      ),
-                    ),
-                    Text(
-                      '${_penWidth.toInt()}px',
-                      style: theme.textTheme.labelMedium,
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          // ─── BOTTOM ACTIONS ─────────────────────
-          Padding(
-            padding: EdgeInsets.only(
-              left: 20,
-              right: 20,
-              top: 12,
-              bottom: MediaQuery.of(context).padding.bottom + 16,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      _signatureController.clear();
-                    },
-                    icon: const Icon(Icons.refresh_rounded),
-                    label: const Text('Hapus'),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  flex: 2,
-                  child: ElevatedButton.icon(
-                    onPressed: _saveSignature,
-                    icon: const Icon(Icons.save_rounded),
-                    label: const Text('Simpan Tanda Tangan'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.secondary,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

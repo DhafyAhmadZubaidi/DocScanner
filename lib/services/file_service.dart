@@ -1,74 +1,149 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
-import 'package:permission_handler/permission_handler.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+import '../models/recipe_extensions.dart';
 import '../models/scan_document.dart';
+import '../models/scan_page.dart';
 
-/// Manages document storage, folders, and file operations
+/// App-private Scoped Storage manager rooted at `<appDocs>/DocScanner/`
+/// preserving v1 upgrade data while enforcing path-traversal safety and atomic .tmp writes.
 class FileService {
-  static const String _docsDir = 'DocScanner';
-  static const String _metaFile = 'documents.json';
+  static const String _docsDirName = 'DocScanner';
+  static const String _metaFileName = 'documents.json';
+  static final RegExp _safeIdPattern = RegExp(r'^[a-zA-Z0-9_-]+$');
 
-  /// Requests access to the public Download folder right before a PDF/image
-  /// export actually needs to write there — instead of prompting for it (and
-  /// launching the "All files access" Settings screen) on every app launch,
-  /// which used to delay and interrupt the splash animation. The core
-  /// scan/edit/save-as-group flow never calls this: it only ever writes into
-  /// the app's own sandboxed storage, which needs no permission at all.
-  Future<bool> ensurePublicStorageAccess() async {
-    if (!Platform.isAndroid) return true;
-    await Permission.storage.request();
-    if (await Permission.manageExternalStorage.isDenied) {
-      final status = await Permission.manageExternalStorage.request();
-      return status.isGranted;
+  final Future<Directory> Function()? _baseDirOverride;
+
+  FileService({Future<Directory> Function()? baseDirOverride})
+      : _baseDirOverride = baseDirOverride;
+
+  /// Validates that [id] contains only `[a-zA-Z0-9_-]+`, rejecting path traversal attempts.
+  static void validateSafeId(String id) {
+    if (id.isEmpty || !_safeIdPattern.hasMatch(id)) {
+      throw ArgumentError.value(
+        id,
+        'id',
+        'Identifier mengandung karakter tidak valid',
+      );
     }
-    return true;
   }
 
-  /// Get the app's document storage directory
-  Future<Directory> get _storageDir async {
+  /// Sanitizes an arbitrary identifier into a safe filename token.
+  static String sanitizeIdentifier(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    return cleaned.isEmpty ? 'item' : cleaned;
+  }
+
+  /// Sanitizes user-supplied export titles into safe cross-platform file basenames.
+  static String sanitizeFileName(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_');
+    final collapsed = trimmed.replaceAll(RegExp(r'\s+'), '_');
+    return collapsed.isEmpty ? 'DocScanner' : collapsed;
+  }
+
+  Future<Directory> get storageDir async {
+    if (_baseDirOverride != null) {
+      final custom = await _baseDirOverride();
+      if (!custom.existsSync()) {
+        custom.createSync(recursive: true);
+      }
+      return custom;
+    }
     final appDir = await getApplicationDocumentsDirectory();
-    final dir = Directory(p.join(appDir.path, _docsDir));
+    final dir = Directory(p.join(appDir.path, _docsDirName));
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    return dir;
+  }
+
+  Future<File> get _metaFile async {
+    final dir = await storageDir;
+    return File(p.join(dir.path, _metaFileName));
+  }
+
+  Future<Directory> getThumbsDirectory() async {
+    final base = await storageDir;
+    final dir = Directory(p.join(base.path, 'thumbs'));
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
     return dir;
   }
 
-  /// Get path to metadata JSON file
-  Future<File> get _metaFilePath async {
-    final dir = await _storageDir;
-    return File(p.join(dir.path, _metaFile));
+  Future<Directory> getSignaturesDirectory() async {
+    final base = await storageDir;
+    final dir = Directory(p.join(base.path, 'signatures'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
   }
 
-  // ─── DOCUMENT OPERATIONS ──────────────────────────────────
+  Future<Directory> getExportedPdfsDirectory() async {
+    final base = await storageDir;
+    final dir = Directory(p.join(base.path, 'exports', 'pdf'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
 
-  /// Save a list of documents to metadata
+  Future<Directory> getExportedImagesDirectory() async {
+    final base = await storageDir;
+    final dir = Directory(p.join(base.path, 'exports', 'images'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Atomically writes [documents] to documents.json via a flushed .tmp rename.
   Future<void> saveDocuments(List<ScanDocument> documents) async {
-    final file = await _metaFilePath;
-    final jsonList = documents.map((d) => d.toJson()).toList();
-    await file.writeAsString(jsonEncode(jsonList));
+    final targetFile = await _metaFile;
+    final tmpFile = File('${targetFile.path}.tmp');
+    final encoded = jsonEncode(documents.map((d) => d.toJson()).toList());
+
+    final raf = await tmpFile.open(mode: FileMode.write);
+    try {
+      await raf.writeString(encoded);
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+
+    try {
+      await tmpFile.rename(targetFile.path);
+    } catch (_) {
+      await tmpFile.copy(targetFile.path);
+      if (await tmpFile.exists()) {
+        await tmpFile.delete();
+      }
+    }
   }
 
-  /// Load all documents from metadata
+  /// Loads all saved documents from documents.json, running deterministic v1 -> v2 migration.
   Future<List<ScanDocument>> loadDocuments() async {
     try {
-      final file = await _metaFilePath;
-      if (!await file.exists()) return [];
-      final content = await file.readAsString();
+      final file = await _metaFile;
+      if (!file.existsSync()) return [];
+      final content = file.readAsStringSync();
+      if (content.trim().isEmpty) return [];
       final jsonList = jsonDecode(content) as List<dynamic>;
       return jsonList
           .map((j) => ScanDocument.fromJson(j as Map<String, dynamic>))
           .toList();
-    } catch (e) {
+    } catch (_) {
       return [];
     }
   }
 
-  /// Create a new folder for a document
+  /// Creates an app-private folder for [documentId] after verifying path-traversal safety.
   Future<String> createDocumentFolder(String documentId) async {
-    final dir = await _storageDir;
+    validateSafeId(documentId);
+    final dir = await storageDir;
     final folder = Directory(p.join(dir.path, documentId));
     if (!await folder.exists()) {
       await folder.create(recursive: true);
@@ -76,122 +151,266 @@ class FileService {
     return folder.path;
   }
 
-  /// Save an image file to a document folder
+  /// Copies a raw source scan/photo into `<appDocs>/DocScanner/<docId>/orig_<pageId>.<ext>`.
+  /// Source files are never overwritten by subsequent edits.
   Future<String> saveImageToDocument(
-      String documentId, String sourcePath, String pageId) async {
+    String documentId,
+    String sourcePath,
+    String pageId,
+  ) async {
+    validateSafeId(documentId);
+    validateSafeId(pageId);
     final folderPath = await createDocumentFolder(documentId);
-    final extension = p.extension(sourcePath);
-    final destPath = p.join(folderPath, '$pageId$extension');
+    final rawExt = p.extension(sourcePath).toLowerCase();
+    final ext = (rawExt.isEmpty) ? '.jpg' : rawExt;
+    final destPath = p.join(folderPath, 'orig_$pageId$ext');
+    if (p.equals(sourcePath, destPath)) {
+      return destPath;
+    }
     await File(sourcePath).copy(destPath);
     return destPath;
   }
 
-  /// Delete a document and all its files
+  /// Deletes a document directory and any cached thumbnails belonging to [documentId].
   Future<void> deleteDocument(String documentId) async {
-    final dir = await _storageDir;
+    validateSafeId(documentId);
+    final dir = await storageDir;
     final folder = Directory(p.join(dir.path, documentId));
     if (await folder.exists()) {
       await folder.delete(recursive: true);
     }
+
+    final thumbsDir = await getThumbsDirectory();
+    final prefix = '${sanitizeIdentifier(documentId)}_';
+    if (await thumbsDir.exists()) {
+      await for (final entity in thumbsDir.list()) {
+        if (entity is File && p.basename(entity.path).startsWith(prefix)) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    }
   }
 
-  /// Rename a document
   Future<void> renameDocument(
-      List<ScanDocument> documents, String documentId, String newName) async {
+    List<ScanDocument> documents,
+    String documentId,
+    String newName,
+  ) async {
+    validateSafeId(documentId);
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
     final doc = documents.firstWhere((d) => d.id == documentId);
-    doc.name = newName;
+    doc.name = trimmed;
     doc.updatedAt = DateTime.now();
     await saveDocuments(documents);
   }
 
-  // ─── SEARCH ───────────────────────────────────────────────
+  /// Appends [sourcePages] (from a new scan, gallery import, or another document group)
+  /// as new pages at the end of [targetDocumentId], preserving all PageEditRecipe edits & cachedOcr.
+  /// If [removeSourceDocumentId] is provided (e.g. Drag-and-Drop merge on HomeScreen), removes that old group.
+  Future<ScanDocument> appendPagesToDocument({
+    required String targetDocumentId,
+    required List<ScanPage> sourcePages,
+    String? removeSourceDocumentId,
+  }) async {
+    validateSafeId(targetDocumentId);
+    if (removeSourceDocumentId != null &&
+        removeSourceDocumentId == targetDocumentId) {
+      throw ArgumentError('Tidak dapat menggabungkan dokumen ke dirinya sendiri');
+    }
 
-  /// Search documents by name
+    final allDocs = await loadDocuments();
+    final targetIdx = allDocs.indexWhere((d) => d.id == targetDocumentId);
+    if (targetIdx < 0) {
+      throw StateError('Kelompok dokumen tujuan tidak ditemukan');
+    }
+
+    final targetDoc = allDocs[targetIdx];
+    const uuid = Uuid();
+
+    for (final srcPage in sourcePages) {
+      final newPageId =
+          'p_${uuid.v4().replaceAll('-', '').substring(0, 12)}';
+      String copiedPath = srcPage.imagePath;
+      if (File(srcPage.imagePath).existsSync()) {
+        copiedPath = await saveImageToDocument(
+          targetDocumentId,
+          srcPage.imagePath,
+          newPageId,
+        );
+      }
+
+      final updatedRecipe = srcPage.recipe.copyWith(sourcePath: copiedPath);
+      targetDoc.pages.add(
+        ScanPage(
+          id: newPageId,
+          imagePath: copiedPath,
+          orderIndex: targetDoc.pages.length,
+          capturedAt: srcPage.capturedAt,
+          recipe: updatedRecipe,
+          cachedOcr: srcPage.cachedOcr,
+        ),
+      );
+    }
+
+    targetDoc.syncMetadataFlags();
+    targetDoc.updatedAt = DateTime.now();
+
+    if (removeSourceDocumentId != null &&
+        removeSourceDocumentId.trim().isNotEmpty) {
+      await deleteDocument(removeSourceDocumentId);
+      allDocs.removeWhere((d) => d.id == removeSourceDocumentId);
+    }
+
+    // Move updated target group to the top of Recent
+    allDocs.removeWhere((d) => d.id == targetDocumentId);
+    allDocs.insert(0, targetDoc);
+    await saveDocuments(allDocs);
+    return targetDoc;
+  }
+
+  /// Extracts a single [page] into a standalone new document group persisted at the top of `documents.json`.
+  Future<ScanDocument> extractPageToNewDocument({
+    required ScanPage page,
+    required String newName,
+    String category = DocumentCategories.document,
+  }) async {
+    const uuid = Uuid();
+    final newDocId = 'doc_${uuid.v4().replaceAll('-', '').substring(0, 12)}';
+    final newPageId = 'p_${uuid.v4().replaceAll('-', '').substring(0, 12)}';
+    final folderPath = await createDocumentFolder(newDocId);
+
+    String copiedPath = page.imagePath;
+    if (File(page.imagePath).existsSync()) {
+      copiedPath = await saveImageToDocument(
+        newDocId,
+        page.imagePath,
+        newPageId,
+      );
+    }
+
+    final newPage = ScanPage(
+      id: newPageId,
+      imagePath: copiedPath,
+      orderIndex: 0,
+      capturedAt: page.capturedAt,
+      recipe: page.recipe.copyWith(sourcePath: copiedPath),
+      cachedOcr: page.cachedOcr,
+    );
+
+    final sanitizedTitle = newName.trim().isEmpty ? 'Dokumen_Baru' : newName.trim();
+    final newDoc = ScanDocument(
+      id: newDocId,
+      name: sanitizedTitle,
+      folderPath: folderPath,
+      category: category,
+      pages: [newPage],
+    );
+
+    final allDocs = await loadDocuments();
+    allDocs.insert(0, newDoc);
+    await saveDocuments(allDocs);
+    return newDoc;
+  }
+
+  /// Returns all unique non-empty custom tags across [documents], sorted alphabetically.
+  List<String> collectAllTags(List<ScanDocument> documents) {
+    final seen = <String, String>{};
+    for (final doc in documents) {
+      for (final tag in doc.tags) {
+        final trimmed = tag.trim();
+        if (trimmed.isNotEmpty) {
+          seen.putIfAbsent(trimmed.toLowerCase(), () => trimmed);
+        }
+      }
+    }
+    final sorted = seen.values.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return sorted;
+  }
+
+  /// Searches documents across title, all tags, category, and concatenated cached OCR text.
   List<ScanDocument> searchDocuments(
-      List<ScanDocument> documents, String query) {
-    if (query.isEmpty) return documents;
-    final lowerQuery = query.toLowerCase();
-    return documents
-        .where((d) => d.name.toLowerCase().contains(lowerQuery))
-        .toList();
+    List<ScanDocument> documents,
+    String query,
+  ) {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return List<ScanDocument>.from(documents);
+    final q = trimmed.toLowerCase();
+    return documents.where((doc) {
+      if (doc.name.toLowerCase().contains(q)) return true;
+      if (doc.tags.any((t) => t.toLowerCase().contains(q))) {
+        return true;
+      }
+      if (doc.category.toLowerCase().contains(q)) return true;
+      return doc.searchableOcrText.toLowerCase().contains(q);
+    }).toList();
   }
 
-  // ─── FOLDER MANAGEMENT ────────────────────────────────────
+  static const List<String> _imageExts = [
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+  ];
 
-  /// List all user-created folders (directories inside storage)
-  Future<List<String>> listFolders() async {
-    final dir = await _storageDir;
-    final entities = await dir.list().toList();
-    return entities
-        .whereType<Directory>()
-        .map((d) => p.basename(d.path))
-        .toList();
-  }
-
-  /// Get storage path for external use
-  Future<String> getStoragePath() async {
-    final dir = await _storageDir;
-    return dir.path;
-  }
-
-  // ─── PDF GALLERY ──────────────────────────────────────────
-
-  static const String _pdfDir = '/storage/emulated/0/Download/DocScanner/PDF';
-  static const String _imageDir = '/storage/emulated/0/Download/DocScanner/Foto';
-
-  static const _imageExts = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
-
-  /// List all saved image files from Download/DocScanner/Foto
+  /// Lists app-exported JPG/PNG images stored inside app-private `DocScanner/exports/images/`.
   Future<List<File>> listSavedImages() async {
     try {
-      final dir = Directory(_imageDir);
-      if (!await dir.exists()) return [];
-
+      final dir = await getExportedImagesDirectory();
       final entities = await dir.list().toList();
-      final imgFiles = entities
+      final files = entities
           .whereType<File>()
           .where((f) => _imageExts.contains(p.extension(f.path).toLowerCase()))
           .toList();
-
-      imgFiles.sort((a, b) {
-        final aStat = a.statSync();
-        final bStat = b.statSync();
-        return bStat.modified.compareTo(aStat.modified);
-      });
-
-      return imgFiles;
-    } catch (e) {
+      files.sort(
+        (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
+      );
+      return files;
+    } catch (_) {
       return [];
     }
   }
 
-  /// List all saved PDF files from Download/DocScanner/PDF
+  /// Lists app-exported PDFs stored inside app-private `DocScanner/exports/pdf/`.
   Future<List<File>> listSavedPdfs() async {
     try {
-      final dir = Directory(_pdfDir);
-      if (!await dir.exists()) return [];
-
+      final dir = await getExportedPdfsDirectory();
       final entities = await dir.list().toList();
-      final pdfFiles = entities
+      final files = entities
           .whereType<File>()
           .where((f) => p.extension(f.path).toLowerCase() == '.pdf')
           .toList();
-
-      // Sort by last modified, newest first
-      pdfFiles.sort((a, b) {
-        final aStat = a.statSync();
-        final bStat = b.statSync();
-        return bStat.modified.compareTo(aStat.modified);
-      });
-
-      return pdfFiles;
-    } catch (e) {
+      files.sort(
+        (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
+      );
+      return files;
+    } catch (_) {
       return [];
     }
   }
 
-  /// Delete a PDF file by path
-  Future<bool> deletePdf(String filePath) async {
+  /// Imports an external PDF (from file_picker or ACTION_SEND) into `exports/pdf/` for viewing/editing.
+  Future<File> importExternalPdf(String sourcePdfPath, {String? preferredName}) async {
+    final exportsDir = await getExportedPdfsDirectory();
+    final baseName = sanitizeFileName(
+      preferredName ?? p.basenameWithoutExtension(sourcePdfPath),
+    );
+    String candidate = p.join(exportsDir.path, '$baseName.pdf');
+    if (p.equals(sourcePdfPath, candidate)) {
+      return File(candidate);
+    }
+    int suffix = 1;
+    while (await File(candidate).exists()) {
+      candidate = p.join(exportsDir.path, '${baseName}_$suffix.pdf');
+      suffix++;
+    }
+    return File(sourcePdfPath).copy(candidate);
+  }
+
+  Future<bool> deleteFile(String filePath) async {
     try {
       final file = File(filePath);
       if (await file.exists()) {
@@ -199,12 +418,14 @@ class FileService {
         return true;
       }
       return false;
-    } catch (e) {
+    } catch (_) {
       return false;
     }
   }
 
-  /// Get info about a PDF file (name, size in bytes, last modified)
+  /// Backward-compatible alias for deleting an exported PDF/file.
+  Future<bool> deletePdf(String filePath) => deleteFile(filePath);
+
   Map<String, dynamic> getPdfInfo(File file) {
     try {
       final stat = file.statSync();
@@ -216,7 +437,7 @@ class FileService {
         'sizeFormatted': formatBytes(stat.size),
         'modified': stat.modified,
       };
-    } catch (e) {
+    } catch (_) {
       return {
         'name': p.basenameWithoutExtension(file.path),
         'fileName': p.basename(file.path),
@@ -228,9 +449,7 @@ class FileService {
     }
   }
 
-  // ─── CACHE CLEANUP ────────────────────────────────────────
-
-  static const List<String> _junkSuffixes = [
+  static const List<String> _legacyGeneratedSuffixes = [
     '_bw',
     '_magic',
     '_gray',
@@ -241,38 +460,53 @@ class FileService {
     '_compressed',
   ];
 
-  bool _isGeneratedVariant(String fileName) {
-    final base = p.basenameWithoutExtension(fileName);
-    return _junkSuffixes.any((suffix) => base.endsWith(suffix));
+  bool _isLegacyGeneratedVariant(String filePath) {
+    final base = p.basenameWithoutExtension(filePath);
+    return _legacyGeneratedSuffixes.any((s) => base.endsWith(s));
   }
 
-  /// All file paths still referenced by saved documents — never treated as junk.
   Future<Set<String>> _referencedPaths() async {
     final docs = await loadDocuments();
     final referenced = <String>{};
     for (final doc in docs) {
-      if (doc.thumbnailPath != null) referenced.add(doc.thumbnailPath!);
+      if (doc.thumbnailPath != null) {
+        referenced.add(p.normalize(doc.thumbnailPath!));
+      }
+      if (doc.pdfPath != null) {
+        referenced.add(p.normalize(doc.pdfPath!));
+      }
       for (final page in doc.pages) {
-        referenced.add(page.imagePath);
-        if (page.processedImagePath != null) {
-          referenced.add(page.processedImagePath!);
+        referenced.add(p.normalize(page.imagePath));
+        referenced.add(p.normalize(page.recipe.sourcePath));
+        if (page.thumbnailPath != null) {
+          referenced.add(p.normalize(page.thumbnailPath!));
+        }
+        for (final sig in page.recipe.signatures) {
+          referenced.add(p.normalize(sig.signaturePngPath));
         }
       }
     }
     return referenced;
   }
 
-  /// Leftover filter/rotate/crop variants and shared-image temp copies that
-  /// no saved document points to anymore.
   Future<List<File>> _orphanedCacheFiles() async {
     final referenced = await _referencedPaths();
     final orphaned = <File>[];
 
-    final storage = await _storageDir;
-    await for (final entity in storage.list(recursive: true)) {
+    final thumbsDir = await getThumbsDirectory();
+    if (await thumbsDir.exists()) {
+      await for (final entity in thumbsDir.list()) {
+        if (entity is File && !referenced.contains(p.normalize(entity.path))) {
+          orphaned.add(entity);
+        }
+      }
+    }
+
+    final base = await storageDir;
+    await for (final entity in base.list(recursive: true)) {
       if (entity is File &&
-          _isGeneratedVariant(entity.path) &&
-          !referenced.contains(entity.path)) {
+          _isLegacyGeneratedVariant(entity.path) &&
+          !referenced.contains(p.normalize(entity.path))) {
         orphaned.add(entity);
       }
     }
@@ -283,10 +517,14 @@ class FileService {
         await for (final entity in tempDir.list()) {
           if (entity is File) {
             final name = p.basename(entity.path);
-            final isTempJunk = name.startsWith('shared_image_') ||
+            final isTempCache = name.startsWith('shared_image_') ||
+                name.startsWith('shared_pdf_') ||
+                name.startsWith('scan_page_') ||
+                name.startsWith('ocr_upright_') ||
+                name.startsWith('pdf_thumb_') ||
                 name.startsWith('recompress_') ||
-                _isGeneratedVariant(name);
-            if (isTempJunk && !referenced.contains(entity.path)) {
+                _isLegacyGeneratedVariant(name);
+            if (isTempCache && !referenced.contains(p.normalize(entity.path))) {
               orphaned.add(entity);
             }
           }
@@ -297,33 +535,29 @@ class FileService {
     return orphaned;
   }
 
-  /// Total bytes that [cleanupOrphanedCache] would reclaim, without deleting.
   Future<int> calculateOrphanedCacheSize() async {
     final files = await _orphanedCacheFiles();
     int total = 0;
-    for (final file in files) {
+    for (final f in files) {
       try {
-        total += await file.length();
+        total += await f.length();
       } catch (_) {}
     }
     return total;
   }
 
-  /// Delete orphaned filter/rotate/crop/thumbnail variants and shared-image
-  /// temp copies. Returns the number of bytes freed.
   Future<int> cleanupOrphanedCache() async {
     final files = await _orphanedCacheFiles();
     int freed = 0;
-    for (final file in files) {
+    for (final f in files) {
       try {
-        freed += await file.length();
-        await file.delete();
+        freed += await f.length();
+        await f.delete();
       } catch (_) {}
     }
     return freed;
   }
 
-  /// Format file size to human-readable string
   String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';

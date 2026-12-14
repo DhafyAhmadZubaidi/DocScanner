@@ -1,0 +1,137 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+/// OS-level Android MethodChannel bridge for ML Kit Document Scanner, Share/Shortcut intents,
+/// Scoped Storage public exports (MediaStore / SAF), BiometricPrompt lock, and native PdfRenderer thumbnails.
+class NativeScannerChannel {
+  static const MethodChannel _channel = MethodChannel(
+    'com.example.coba_aplikasi_flutter/image_processing',
+  );
+
+  /// Launches Google ML Kit Document Scanner (SCANNER_MODE_FULL, JPEG output, gallery allowed).
+  Future<List<String>> scanDocument() async {
+    try {
+      final List<dynamic>? paths =
+          await _channel.invokeMethod<List<dynamic>>('scanDocument');
+      return paths?.cast<String>() ?? const [];
+    } catch (e) {
+      debugPrint('NativeScannerChannel.scanDocument error: $e');
+      return const [];
+    }
+  }
+
+  /// Consumes pending ACTION_SEND / ACTION_SEND_MULTIPLE shared image paths copied to cacheDir.
+  Future<List<String>> getSharedImages() async {
+    try {
+      final List<dynamic>? paths =
+          await _channel.invokeMethod<List<dynamic>>('getSharedImages');
+      return paths?.cast<String>() ?? const [];
+    } catch (e) {
+      debugPrint('NativeScannerChannel.getSharedImages error: $e');
+      return const [];
+    }
+  }
+
+  /// Consumes pending ACTION_SEND / ACTION_SEND_MULTIPLE shared PDF paths copied to cacheDir.
+  Future<List<String>> getSharedPdfs() async {
+    try {
+      final List<dynamic>? paths =
+          await _channel.invokeMethod<List<dynamic>>('getSharedPdfs');
+      return paths?.cast<String>() ?? const [];
+    } catch (e) {
+      debugPrint('NativeScannerChannel.getSharedPdfs error: $e');
+      return const [];
+    }
+  }
+
+  /// Returns and clears the QUICK_SCAN launcher shortcut flag.
+  Future<bool> consumeQuickScanFlag() async {
+    try {
+      final bool? launched =
+          await _channel.invokeMethod<bool>('consumeQuickScanFlag');
+      return launched ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Prompts Android BiometricPrompt (fingerprint / face / device PIN fallback).
+  Future<bool> authenticateBiometric({
+    String title = 'Verifikasi Identitas',
+    String subtitle = 'Gunakan sidik jari atau kunci layar untuk membuka dokumen',
+  }) async {
+    try {
+      final bool? ok = await _channel.invokeMethod<bool>(
+        'authenticateBiometric',
+        <String, String>{
+          'title': title,
+          'subtitle': subtitle,
+        },
+      );
+      return ok ?? false;
+    } catch (e) {
+      debugPrint('NativeScannerChannel.authenticateBiometric error: $e');
+      return false;
+    }
+  }
+
+  /// Exports a file to public `Download/DocScanner/PDF` or `Download/DocScanner/Teks`
+  /// via MediaStore (API 29+) or SAF (API 24-28).
+  Future<String> saveToDownloads({
+    required String sourcePath,
+    required String fileName,
+    String mimeType = 'application/pdf',
+  }) async {
+    final String? publicLocation =
+        await _channel.invokeMethod<String>('saveToDownloads', {
+      'sourcePath': sourcePath,
+      'fileName': fileName,
+      'mimeType': mimeType,
+    });
+    final folder = mimeType.startsWith('image/')
+        ? 'Foto'
+        : (mimeType.startsWith('text/') ? 'Teks' : 'PDF');
+    return publicLocation ?? 'Download/DocScanner/$folder/$fileName';
+  }
+
+  /// Exports a JPEG/PNG image to public `Download/DocScanner/Foto` via MediaStore (API 29+) or SAF.
+  Future<String> saveToGallery({
+    required String sourcePath,
+    required String fileName,
+  }) async {
+    final String? publicLocation =
+        await _channel.invokeMethod<String>('saveToGallery', {
+      'sourcePath': sourcePath,
+      'fileName': fileName,
+    });
+    return publicLocation ?? 'Download/DocScanner/Foto/$fileName';
+  }
+
+  /// Returns the page count of an existing PDF file using Android PdfRenderer.
+  Future<int> getPdfPageCount(String pdfPath) async {
+    final int? count = await _channel.invokeMethod<int>('getPdfPageCount', {
+      'pdfPath': pdfPath,
+    });
+    return count ?? 0;
+  }
+
+  /// Renders a single PDF page to a JPEG thumbnail on disk via Android PdfRenderer.
+  Future<String?> renderPdfPageThumb({
+    required String pdfPath,
+    required int pageIndex,
+    required String outputPath,
+    int maxWidth = 420,
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('renderPdfPageThumb', {
+        'pdfPath': pdfPath,
+        'pageIndex': pageIndex,
+        'maxWidth': maxWidth,
+        'outputPath': outputPath,
+      });
+    } catch (e) {
+      debugPrint('NativeScannerChannel.renderPdfPageThumb error: $e');
+      return null;
+    }
+  }
+}

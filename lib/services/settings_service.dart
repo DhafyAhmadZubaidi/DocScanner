@@ -1,50 +1,90 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:path_provider/path_provider.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import '../models/compression_level.dart';
+import 'package:path_provider/path_provider.dart';
 import '../models/app_settings.dart';
+import '../models/compression_level.dart';
 
-/// Manages persisted app settings (compression preset, etc).
+/// Manages persisted AppSettings in `<appDocs>/DocScanner/settings.json` with atomic .tmp writes
+/// and a global ValueNotifier so theme changes reflect immediately across the app.
 class SettingsService {
-  static const String _docsDir = 'DocScanner';
-  static const String _settingsFile = 'settings.json';
+  static const String _docsDirName = 'DocScanner';
+  static const String _settingsFileName = 'settings.json';
 
-  Future<File> get _settingsFilePath async {
-    final appDir = await getApplicationDocumentsDirectory();
-    final dir = Directory(p.join(appDir.path, _docsDir));
+  static final ValueNotifier<AppSettings> notifier =
+      ValueNotifier<AppSettings>(const AppSettings());
+
+  final Future<Directory> Function()? _baseDirOverride;
+
+  SettingsService({Future<Directory> Function()? baseDirOverride})
+      : _baseDirOverride = baseDirOverride;
+
+  Future<File> get _settingsFile async {
+    final Directory dir;
+    if (_baseDirOverride != null) {
+      dir = await _baseDirOverride();
+    } else {
+      final appDir = await getApplicationDocumentsDirectory();
+      dir = Directory(p.join(appDir.path, _docsDirName));
+    }
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    return File(p.join(dir.path, _settingsFile));
+    return File(p.join(dir.path, _settingsFileName));
   }
 
-  /// Load all persisted settings, defaulting to [AppSettings]'s defaults.
   Future<AppSettings> loadSettings() async {
     try {
-      final file = await _settingsFilePath;
-      if (!await file.exists()) return const AppSettings();
+      final file = await _settingsFile;
+      if (!await file.exists()) {
+        return const AppSettings();
+      }
       final content = await file.readAsString();
-      final json = jsonDecode(content) as Map<String, dynamic>;
-      return AppSettings.fromJson(json);
-    } catch (e) {
+      if (content.trim().isEmpty) return const AppSettings();
+      final decoded = jsonDecode(content) as Map<String, dynamic>;
+      final settings = AppSettings.fromJson(decoded);
+      if (_baseDirOverride == null) {
+        notifier.value = settings;
+      }
+      return settings;
+    } catch (_) {
       return const AppSettings();
     }
   }
 
-  /// Persist the full settings object.
   Future<void> saveSettings(AppSettings settings) async {
-    final file = await _settingsFilePath;
-    await file.writeAsString(jsonEncode(settings.toJson()));
+    final targetFile = await _settingsFile;
+    final tmpFile = File('${targetFile.path}.tmp');
+    final encoded = jsonEncode(settings.toJson());
+
+    final raf = await tmpFile.open(mode: FileMode.write);
+    try {
+      await raf.writeString(encoded);
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+
+    try {
+      await tmpFile.rename(targetFile.path);
+    } catch (_) {
+      await tmpFile.copy(targetFile.path);
+      if (await tmpFile.exists()) {
+        await tmpFile.delete();
+      }
+    }
+
+    if (_baseDirOverride == null) {
+      notifier.value = settings;
+    }
   }
 
-  /// Load the saved compression preset, defaulting to [CompressionLevel.medium].
   Future<CompressionLevel> loadCompressionLevel() async =>
-      (await loadSettings()).compressionLevel;
+      (await loadSettings()).nearestPreset;
 
-  /// Persist the selected compression preset.
   Future<void> saveCompressionLevel(CompressionLevel level) async {
-    final settings = await loadSettings();
-    await saveSettings(settings.copyWith(compressionLevel: level));
+    final current = await loadSettings();
+    await saveSettings(current.copyWith(defaultTargetMb: level.targetMb));
   }
 }

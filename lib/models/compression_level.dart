@@ -1,43 +1,71 @@
-/// Output compression presets for generated PDFs and saved images.
+/// Output target-size presets aligned with ExportScreen (Ringan / Seimbang / HD)
+/// while remaining backward-compatible with v1 small/medium/large JSON keys.
 enum CompressionLevel {
-  small(maxDimension: 1200, quality: 60),
-  medium(maxDimension: 1650, quality: 75),
-  large(maxDimension: 2480, quality: 85);
+  small(targetMb: 0.8, maxDimension: 1350, quality: 62),
+  medium(targetMb: 2.0, maxDimension: 1850, quality: 78),
+  large(targetMb: 6.0, maxDimension: 2950, quality: 90);
 
-  const CompressionLevel({required this.maxDimension, required this.quality});
+  const CompressionLevel({
+    required this.targetMb,
+    required this.maxDimension,
+    required this.quality,
+  });
 
-  /// Longest side (px) an output image is downscaled to.
+  final double targetMb;
   final int maxDimension;
-
-  /// JPEG encode quality (0-100).
   final int quality;
 
   String get label {
     switch (this) {
       case CompressionLevel.small:
-        return 'Kecil';
+        return 'Ringan';
       case CompressionLevel.medium:
-        return 'Sedang';
+        return 'Seimbang';
       case CompressionLevel.large:
-        return 'Besar';
+        return 'HD';
+    }
+  }
+
+  String get badgeLabel {
+    switch (this) {
+      case CompressionLevel.small:
+        return 'Ringan (0.8 MB)';
+      case CompressionLevel.medium:
+        return 'Seimbang (2.0 MB)';
+      case CompressionLevel.large:
+        return 'HD (6.0 MB)';
     }
   }
 
   String get description {
     switch (this) {
       case CompressionLevel.small:
-        return 'File paling ringan, cocok untuk upload ke portal dengan batas ukuran ketat';
+        return 'Ukuran paling ringkas (~0.8 MB), cocok untuk portal unggah ketat';
       case CompressionLevel.medium:
-        return 'Seimbang antara ukuran file dan kejelasan teks';
+        return 'Seimbang (~2.0 MB) antara ukuran file dan ketajaman teks';
       case CompressionLevel.large:
-        return 'Kualitas tertinggi, ukuran file lebih besar — cocok untuk arsip';
+        return 'Resolusi tinggi (~6.0 MB), optimal untuk cetak dan arsip';
     }
   }
 
+  static CompressionLevel fromTargetMb(double mb) {
+    if ((mb - 0.8).abs() < 0.15) return CompressionLevel.small;
+    if ((mb - 6.0).abs() < 0.35) return CompressionLevel.large;
+    return CompressionLevel.medium;
+  }
+
   static CompressionLevel fromName(String? name) {
-    return CompressionLevel.values.firstWhere(
-      (l) => l.name == name,
-      orElse: () => CompressionLevel.medium,
-    );
+    switch (name?.toLowerCase()) {
+      case 'small':
+      case 'ringan':
+        return CompressionLevel.small;
+      case 'large':
+      case 'hd':
+        return CompressionLevel.large;
+      case 'medium':
+      case 'seimbang':
+      default:
+        return CompressionLevel.medium;
+    }
   }
 }

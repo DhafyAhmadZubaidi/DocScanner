@@ -1,0 +1,54 @@
+use crate::error::DocError;
+use crate::imaging::codec::decode_rgb_entry_cached;
+use crate::imaging::composite::composite_signatures;
+use crate::imaging::filters::{apply_brightness_contrast, apply_document_filter};
+use crate::imaging::geometry::{apply_rotations, downscale_to_max_dim, warp_perspective_quad};
+use crate::pipeline::recipe::{DocumentFilter, PageEditRecipe};
+use image::RgbImage;
+
+/// Stage 1-3: Decode -> 4-point Perspective Warp (or parallel downscale) -> Quarter & Fine Rotations.
+pub fn execute_geometry_stage(
+    recipe: &PageEditRecipe,
+    max_dimension: Option<u32>,
+) -> Result<RgbImage, DocError> {
+    let entry = decode_rgb_entry_cached(&recipe.source_path)?;
+
+    let cropped = if let Some(ref quad) = recipe.crop_quad {
+        let base = match max_dimension {
+            Some(max_dim) if max_dim <= 1600 => entry.preview_source(2048),
+            _ => &entry.full_rgb,
+        };
+        warp_perspective_quad(base, quad, max_dimension)?
+    } else if let Some(max_dim) = max_dimension {
+        downscale_to_max_dim(entry.preview_source(max_dim), max_dim)
+    } else {
+        entry.full_rgb.clone()
+    };
+
+    Ok(apply_rotations(
+        cropped,
+        recipe.rotation_quarters,
+        recipe.fine_angle_deg,
+    ))
+}
+
+/// Stage 4-6: DocumentFilter -> Brightness/Contrast LUT -> Signature Alpha Composite.
+pub fn execute_enhancement_stage(
+    geo_img: &RgbImage,
+    filter: DocumentFilter,
+    recipe: &PageEditRecipe,
+) -> Result<RgbImage, DocError> {
+    let mut enhanced = apply_document_filter(geo_img, filter);
+    apply_brightness_contrast(&mut enhanced, recipe.brightness, recipe.contrast);
+    composite_signatures(&mut enhanced, &recipe.signatures)?;
+    Ok(enhanced)
+}
+
+/// Runs the complete deterministic 6-stage non-destructive PageEditRecipe pipeline.
+pub fn execute_recipe(
+    recipe: &PageEditRecipe,
+    max_dimension: Option<u32>,
+) -> Result<RgbImage, DocError> {
+    let geo = execute_geometry_stage(recipe, max_dimension)?;
+    execute_enhancement_stage(&geo, recipe.filter, recipe)
+}

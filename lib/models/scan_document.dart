@@ -1,85 +1,296 @@
+import 'dart:io';
 import 'scan_page.dart';
 
-/// Represents a scanned document with multiple pages
+/// Supported smart document categories shown on HomeScreen filter pills.
+class DocumentCategories {
+  DocumentCategories._();
+
+  static const String all = 'Semua';
+  static const String document = 'Dokumen';
+  static const String pdf = 'PDF';
+  static const String idCard = 'KTP & ID';
+  static const String receipt = 'Nota';
+
+  static const List<String> filterOrder = [
+    all,
+    document,
+    pdf,
+    idCard,
+    receipt,
+  ];
+}
+
+/// Represents a multi-page scanned document persisted in documents.json (schemaVersion: 2).
+/// Supports dynamic multi-tags (`tags`), biometric lock (`isLocked`), and cached on-disk metrics
+/// so 120Hz library scrolling performs zero disk I/O.
 class ScanDocument {
+  static const int currentSchemaVersion = 2;
+
+  final int schemaVersion;
   final String id;
   String name;
   final String folderPath;
-  final List<ScanPage> pages;
-  final DateTime createdAt;
-  DateTime updatedAt;
+  String category;
+  final List<String> tags;
+  bool isLocked;
+  bool hasOcr;
+  bool hasSignature;
   String? pdfPath;
   String? thumbnailPath;
+  final DateTime createdAt;
+  DateTime updatedAt;
+  final List<ScanPage> pages;
+
+  int? _cachedApproxBytes;
+  String? _cachedDisplayThumbnail;
+  bool _thumbResolved = false;
 
   ScanDocument({
+    this.schemaVersion = currentSchemaVersion,
     required this.id,
     required this.name,
     required this.folderPath,
-    List<ScanPage>? pages,
-    DateTime? createdAt,
-    DateTime? updatedAt,
+    this.category = DocumentCategories.document,
+    List<String>? tags,
+    String? smartTag,
+    this.isLocked = false,
+    bool? hasOcr,
+    bool? hasSignature,
     this.pdfPath,
     this.thumbnailPath,
-  })  : pages = pages ?? [],
+    DateTime? createdAt,
+    DateTime? updatedAt,
+    List<ScanPage>? pages,
+  })  : tags = _normalizeTags(tags, smartTag),
+        pages = pages ?? [],
         createdAt = createdAt ?? DateTime.now(),
-        updatedAt = updatedAt ?? DateTime.now();
+        updatedAt = updatedAt ?? DateTime.now(),
+        hasOcr = hasOcr ?? false,
+        hasSignature = hasSignature ?? false {
+    syncMetadataFlags();
+  }
 
-  /// Number of pages in this document
+  static List<String> _normalizeTags(List<String>? rawTags, String? legacyTag) {
+    final result = <String>[];
+    final seen = <String>{};
+    void addIfValid(String? raw) {
+      if (raw == null) return;
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return;
+      final key = trimmed.toLowerCase();
+      if (seen.add(key)) {
+        result.add(trimmed);
+      }
+    }
+
+    if (rawTags != null) {
+      for (final t in rawTags) {
+        addIfValid(t);
+      }
+    }
+    addIfValid(legacyTag);
+    return result;
+  }
+
+  /// Backward-compatible primary tag getter (returns first tag in [tags], or null).
+  String? get smartTag => tags.isEmpty ? null : tags.first;
+
+  /// Backward-compatible setter syncing legacy callers with [tags].
+  set smartTag(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      tags.clear();
+    } else if (tags.isEmpty) {
+      tags.add(trimmed);
+    } else if (!hasTag(trimmed)) {
+      tags[0] = trimmed;
+    }
+  }
+
+  bool hasTag(String tag) {
+    final q = tag.trim().toLowerCase();
+    return q.isNotEmpty && tags.any((t) => t.toLowerCase() == q);
+  }
+
+  void addTag(String tag) {
+    final trimmed = tag.trim();
+    if (trimmed.isEmpty || hasTag(trimmed)) return;
+    tags.add(trimmed);
+  }
+
+  void removeTag(String tag) {
+    final q = tag.trim().toLowerCase();
+    tags.removeWhere((t) => t.toLowerCase() == q);
+  }
+
   int get pageCount => pages.length;
 
-  /// Get thumbnail: first page image or explicit thumbnail
-  String? get displayThumbnail => thumbnailPath ?? pages.firstOrNull?.imagePath;
+  void invalidateDiskCache() {
+    _cachedApproxBytes = null;
+    _cachedDisplayThumbnail = null;
+    _thumbResolved = false;
+  }
 
-  /// Add a page to this document
+  String? get displayThumbnail {
+    if (_thumbResolved) return _cachedDisplayThumbnail;
+    _thumbResolved = true;
+    if (thumbnailPath != null && File(thumbnailPath!).existsSync()) {
+      _cachedDisplayThumbnail = thumbnailPath;
+      return _cachedDisplayThumbnail;
+    }
+    final first = pages.firstOrNull;
+    if (first == null) {
+      _cachedDisplayThumbnail = null;
+      return null;
+    }
+    if (first.thumbnailPath != null &&
+        File(first.thumbnailPath!).existsSync()) {
+      _cachedDisplayThumbnail = first.thumbnailPath;
+      return _cachedDisplayThumbnail;
+    }
+    _cachedDisplayThumbnail = File(first.recipe.sourcePath).existsSync()
+        ? first.recipe.sourcePath
+        : null;
+    return _cachedDisplayThumbnail;
+  }
+
+  /// Concatenates all cached OCR text across pages for instant full-text search on HomeScreen.
+  String get searchableOcrText {
+    if (pages.isEmpty) return '';
+    return pages
+        .map((p) => p.cachedOcr?.fullText ?? '')
+        .where((t) => t.isNotEmpty)
+        .join('\n');
+  }
+
+  /// Computes total on-disk bytes once and caches it in memory for jank-free 120Hz scrolling.
+  int computeApproxBytes() {
+    if (_cachedApproxBytes != null) return _cachedApproxBytes!;
+    int total = 0;
+    if (pdfPath != null) {
+      try {
+        final f = File(pdfPath!);
+        if (f.existsSync()) {
+          _cachedApproxBytes = f.lengthSync();
+          return _cachedApproxBytes!;
+        }
+      } catch (_) {}
+    }
+    for (final page in pages) {
+      try {
+        final f = File(page.imagePath);
+        if (f.existsSync()) {
+          total += f.lengthSync();
+        }
+      } catch (_) {}
+    }
+    _cachedApproxBytes = total;
+    return total;
+  }
+
+  void syncMetadataFlags() {
+    hasOcr = pages.any(
+      (p) => p.cachedOcr != null && p.cachedOcr!.fullText.trim().isNotEmpty,
+    );
+    hasSignature = pages.any((p) => p.recipe.signatures.isNotEmpty);
+    for (int i = 0; i < pages.length; i++) {
+      pages[i].orderIndex = i;
+    }
+    invalidateDiskCache();
+  }
+
   void addPage(ScanPage page) {
     pages.add(page);
+    syncMetadataFlags();
     updatedAt = DateTime.now();
   }
 
-  /// Remove a page by index
   void removePage(int index) {
     if (index >= 0 && index < pages.length) {
       pages.removeAt(index);
+      syncMetadataFlags();
       updatedAt = DateTime.now();
     }
   }
 
-  /// Reorder pages
   void reorderPage(int oldIndex, int newIndex) {
-    if (newIndex > oldIndex) newIndex--;
+    if (oldIndex < 0 || oldIndex >= pages.length) return;
+    int target = newIndex;
+    if (target > oldIndex) target--;
+    target = target.clamp(0, pages.length - 1);
     final page = pages.removeAt(oldIndex);
-    pages.insert(newIndex, page);
+    pages.insert(target, page);
+    syncMetadataFlags();
     updatedAt = DateTime.now();
   }
 
-  /// Convert to JSON for persistence
   Map<String, dynamic> toJson() {
+    syncMetadataFlags();
     return {
+      'schemaVersion': currentSchemaVersion,
       'id': id,
       'name': name,
       'folderPath': folderPath,
-      'pages': pages.map((p) => p.toJson()).toList(),
-      'createdAt': createdAt.toIso8601String(),
-      'updatedAt': updatedAt.toIso8601String(),
+      'category': category,
+      'tags': List<String>.from(tags),
+      'smartTag': smartTag,
+      'isLocked': isLocked,
+      'hasOcr': hasOcr,
+      'hasSignature': hasSignature,
       'pdfPath': pdfPath,
       'thumbnailPath': thumbnailPath,
+      'createdAt': createdAt.toIso8601String(),
+      'updatedAt': updatedAt.toIso8601String(),
+      'pages': pages.map((p) => p.toJson()).toList(),
     };
   }
 
-  /// Create from JSON
+  /// Deserializes v2 ScanDocument and deterministically migrates legacy v1 entries without data loss.
   factory ScanDocument.fromJson(Map<String, dynamic> json) {
+    final pages = (json['pages'] as List<dynamic>?)
+            ?.map((p) => ScanPage.fromJson(p as Map<String, dynamic>))
+            .toList() ??
+        <ScanPage>[];
+    final pdfPath = json['pdfPath'] as String?;
+    final rawCategory = json['category'] as String?;
+    final migratedCategory = (rawCategory != null && rawCategory.isNotEmpty)
+        ? rawCategory
+        : (pdfPath != null && pdfPath.isNotEmpty
+            ? DocumentCategories.pdf
+            : DocumentCategories.document);
+
+    final rawTags = (json['tags'] as List<dynamic>?)
+        ?.whereType<String>()
+        .toList();
+
+    final hasOcrFlag = (json['hasOcr'] as bool?) ??
+        pages.any(
+          (p) => p.cachedOcr != null && p.cachedOcr!.fullText.trim().isNotEmpty,
+        );
+    final hasSigFlag = (json['hasSignature'] as bool?) ??
+        pages.any((p) => p.recipe.signatures.isNotEmpty);
+
     return ScanDocument(
+      schemaVersion:
+          (json['schemaVersion'] as num?)?.toInt() ?? currentSchemaVersion,
       id: json['id'] as String,
-      name: json['name'] as String,
-      folderPath: json['folderPath'] as String,
-      pages: (json['pages'] as List<dynamic>?)
-              ?.map((p) => ScanPage.fromJson(p as Map<String, dynamic>))
-              .toList() ??
-          [],
-      createdAt: DateTime.parse(json['createdAt'] as String),
-      updatedAt: DateTime.parse(json['updatedAt'] as String),
-      pdfPath: json['pdfPath'] as String?,
+      name: json['name'] as String? ?? 'Dokumen',
+      folderPath: json['folderPath'] as String? ?? '',
+      category: migratedCategory,
+      tags: rawTags,
+      smartTag: rawTags == null ? json['smartTag'] as String? : null,
+      isLocked: (json['isLocked'] as bool?) ?? false,
+      hasOcr: hasOcrFlag,
+      hasSignature: hasSigFlag,
+      pdfPath: pdfPath,
       thumbnailPath: json['thumbnailPath'] as String?,
+      createdAt: json['createdAt'] != null
+          ? DateTime.tryParse(json['createdAt'] as String) ?? DateTime.now()
+          : DateTime.now(),
+      updatedAt: json['updatedAt'] != null
+          ? DateTime.tryParse(json['updatedAt'] as String) ?? DateTime.now()
+          : DateTime.now(),
+      pages: pages,
     );
   }
 }

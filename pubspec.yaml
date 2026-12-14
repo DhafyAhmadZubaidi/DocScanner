@@ -1,7 +1,7 @@
 name: coba_aplikasi_flutter
 description: "DocScanner - Smart Document Scanner App"
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+2
 
 environment:
   sdk: ^3.10.8
@@ -11,45 +11,45 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
 
-  # Image
-  image: ^4.1.3
-
-  # PDF
-  pdf: ^3.10.7
-  printing: ^5.12.0
-
-
-
   # File & Storage
   path_provider: ^2.1.0
   path: ^1.9.0
-  permission_handler: ^11.3.0
   share_plus: ^12.0.1
   open_filex: ^4.5.0
+  image_picker: ^1.2.4
+  file_picker: ^11.0.3
 
-  # Signature
+  # Signature drawing pad
   signature: ^5.4.1
 
-  # OCR (on-device, offline after first model download via Play Services)
+  # OCR (on-device via Google Play Services)
   google_mlkit_text_recognition: ^0.16.0
 
-  # UI & State
+  # Rust FFI & UI
+  flutter_rust_bridge: ^2.13.0
+  lucide_icons_flutter: ^4.0.5
+  collection: ^1.19.0
   uuid: ^4.3.3
   intl: ^0.19.0
   google_fonts: ^6.1.0
+  freezed_annotation: ^3.1.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
+  freezed: ^3.2.5
+  build_runner: ^2.15.1
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icon/
 
 flutter_launcher_icons:
   android: true
   ios: false
   image_path: "assets/icon/app_icon.png"
-  adaptive_icon_background: "#2B2622"
+  adaptive_icon_background: "#1C1917"
   adaptive_icon_foreground: "assets/icon/app_icon_foreground.png"

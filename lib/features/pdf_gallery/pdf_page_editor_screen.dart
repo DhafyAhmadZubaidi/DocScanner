@@ -1,16 +1,15 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:printing/printing.dart';
 import '../../config/app_theme.dart';
+import '../../services/native_scanner_channel.dart';
 import '../../services/pdf_service.dart';
-import '../../services/settings_service.dart';
 import '../../widgets/reorderable_image_grid.dart';
 
-/// Lets the user reorder or delete pages of an already-generated PDF and
-/// regenerate it in place — without having to re-scan from scratch.
-/// Pops with `true` if the PDF was changed, so the caller can refresh.
+/// Losslessly reorders or deletes pages of an existing PDF using Rust lopdf
+/// while rendering fast page thumbnails via Android's native PdfRenderer.
 class PdfPageEditorScreen extends StatefulWidget {
   final String pdfPath;
   const PdfPageEditorScreen({super.key, required this.pdfPath});
@@ -19,11 +18,21 @@ class PdfPageEditorScreen extends StatefulWidget {
   State<PdfPageEditorScreen> createState() => _PdfPageEditorScreenState();
 }
 
+class _PdfPageEntry {
+  final int originalIndex;
+  final String thumbPath;
+
+  const _PdfPageEntry({
+    required this.originalIndex,
+    required this.thumbPath,
+  });
+}
+
 class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
   final PdfService _pdfService = PdfService();
-  final SettingsService _settingsService = SettingsService();
+  final NativeScannerChannel _nativeChannel = NativeScannerChannel();
 
-  List<String> _pagePaths = [];
+  List<_PdfPageEntry> _entries = [];
   bool _isLoading = true;
   bool _isSaving = false;
   bool _changed = false;
@@ -31,68 +40,86 @@ class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
   @override
   void initState() {
     super.initState();
-    _rasterizePages();
+    _loadPageThumbs();
   }
 
   @override
   void dispose() {
-    // Clean up any temp rasterized pages that never got saved into the PDF.
-    for (final path in _pagePaths) {
+    for (final entry in _entries) {
       try {
-        final file = File(path);
-        if (file.existsSync()) file.deleteSync();
+        final f = File(entry.thumbPath);
+        if (f.existsSync()) f.deleteSync();
       } catch (_) {}
     }
     super.dispose();
   }
 
-  Future<void> _rasterizePages() async {
+  Future<void> _loadPageThumbs() async {
     try {
-      final bytes = await File(widget.pdfPath).readAsBytes();
+      final count = await _nativeChannel.getPdfPageCount(widget.pdfPath);
       final tempDir = await getTemporaryDirectory();
-      final paths = <String>[];
-      var index = 0;
-      await for (final page in Printing.raster(bytes, dpi: 150)) {
-        final pngBytes = await page.toPng();
-        final tempPath = p.join(
-          tempDir.path,
-          'pdfedit_${DateTime.now().millisecondsSinceEpoch}_$index.png',
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final loaded = <_PdfPageEntry>[];
+
+      for (int i = 0; i < count; i++) {
+        final thumbPath = p.join(tempDir.path, 'pdf_thumb_${stamp}_$i.jpg');
+        final out = await _nativeChannel.renderPdfPageThumb(
+          pdfPath: widget.pdfPath,
+          pageIndex: i,
+          maxWidth: 420,
+          outputPath: thumbPath,
         );
-        await File(tempPath).writeAsBytes(pngBytes);
-        paths.add(tempPath);
-        index++;
+        if (out != null && File(out).existsSync()) {
+          loaded.add(_PdfPageEntry(originalIndex: i, thumbPath: out));
+        }
       }
+
       if (!mounted) return;
       setState(() {
-        _pagePaths = paths;
+        _entries = loaded;
         _isLoading = false;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Gagal membuka halaman PDF: $e'), backgroundColor: AppColors.error),
+        SnackBar(
+          content: Text('Gagal memuat halaman PDF: $e'),
+          backgroundColor: AppColors.error,
+        ),
       );
     }
   }
 
   void _onReorder(int oldIndex, int newIndex) {
     setState(() {
-      final item = _pagePaths.removeAt(oldIndex);
-      _pagePaths.insert(newIndex, item);
+      final item = _entries.removeAt(oldIndex);
+      _entries.insert(newIndex, item);
       _changed = true;
     });
   }
 
   Future<void> _deletePage(int index) async {
+    if (_entries.length <= 1) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('PDF membutuhkan minimal 1 halaman')),
+      );
+      return;
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
         title: const Text('Hapus Halaman?'),
-        content: const Text('Halaman ini akan dihapus dari PDF setelah kamu simpan perubahan.'),
+        content: const Text(
+          'Halaman ini akan dihapus secara lossless setelah perubahan disimpan.',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal'),
+          ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
@@ -103,47 +130,29 @@ class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
     );
     if (confirmed != true) return;
 
-    setState(() {
-      _pagePaths.removeAt(index);
-      _changed = true;
-    });
+    final removed = _entries.removeAt(index);
+    try {
+      final f = File(removed.thumbPath);
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+    setState(() => _changed = true);
   }
 
   Future<void> _saveChanges() async {
-    if (_pagePaths.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('PDF butuh minimal 1 halaman')),
-      );
-      return;
-    }
+    if (_entries.isEmpty) return;
 
     setState(() => _isSaving = true);
     try {
-      final settings = await _settingsService.loadSettings();
-      if (settings.useCustomSizeTarget) {
-        await _pdfService.generatePdfWithSizeTarget(
-          imagePaths: _pagePaths,
-          documentName: p.basenameWithoutExtension(widget.pdfPath),
-          outputDir: p.dirname(widget.pdfPath),
-          targetSizeMb: settings.targetSizeMb,
-          showPageNumbers: settings.showPageNumbers,
-          watermarkText: settings.watermarkText,
-        );
-      } else {
-        await _pdfService.generatePdf(
-          imagePaths: _pagePaths,
-          documentName: p.basenameWithoutExtension(widget.pdfPath),
-          outputDir: p.dirname(widget.pdfPath),
-          level: settings.compressionLevel,
-          showPageNumbers: settings.showPageNumbers,
-          watermarkText: settings.watermarkText,
-        );
-      }
+      await _pdfService.reorderPdfPages(
+        inputPdfPath: widget.pdfPath,
+        pageIndices: _entries.map((e) => e.originalIndex).toList(),
+        outputPath: widget.pdfPath,
+      );
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Perubahan PDF tersimpan'),
+          content: Text('Urutan halaman PDF tersimpan tanpa kehilangan kualitas'),
           backgroundColor: AppColors.secondary,
           behavior: SnackBarBehavior.floating,
         ),
@@ -153,7 +162,10 @@ class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
       if (!mounted) return;
       setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Gagal menyimpan: $e'), backgroundColor: AppColors.error),
+        SnackBar(
+          content: Text('Gagal menyimpan PDF: $e'),
+          backgroundColor: AppColors.error,
+        ),
       );
     }
   }
@@ -168,9 +180,12 @@ class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: AppRadius.cardRadius),
         title: const Text('Buang Perubahan?'),
-        content: const Text('Perubahan urutan/hapus halaman belum disimpan.'),
+        content: const Text('Perubahan urutan atau hapus halaman belum disimpan.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal'),
+          ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: ElevatedButton.styleFrom(backgroundColor: AppColors.error),
@@ -188,37 +203,63 @@ class _PdfPageEditorScreenState extends State<PdfPageEditorScreen> {
   Widget build(BuildContext context) {
     return PopScope(
       canPop: false,
-      onPopInvokedWithResult: (didPop, result) {
+      onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _handleBack();
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
+        backgroundColor: const Color(0xFF11100E),
         appBar: AppBar(
-          backgroundColor: AppColors.surfaceDark,
+          backgroundColor: const Color(0xFF1C1A17),
           foregroundColor: Colors.white,
-          leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: _handleBack),
-          title: Text('Edit Halaman • ${_pagePaths.length} hal'),
+          leading: IconButton(
+            icon: const Icon(LucideIcons.arrowLeft, size: 20),
+            tooltip: 'Kembali',
+            onPressed: _handleBack,
+          ),
+          title: Text('Susun Halaman (${_entries.length} hal)'),
           actions: [
-            TextButton(
-              onPressed: (_isSaving || _pagePaths.isEmpty) ? null : _saveChanges,
-              child: _isSaving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                    )
-                  : const Text('Simpan', style: TextStyle(color: AppColors.secondary, fontWeight: FontWeight.w700)),
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: TextButton.icon(
+                onPressed: (_isSaving || _entries.isEmpty) ? null : _saveChanges,
+                icon: _isSaving
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(
+                        LucideIcons.check,
+                        size: 16,
+                        color: Color(0xFF9CC5A8),
+                      ),
+                label: const Text(
+                  'Simpan',
+                  style: TextStyle(
+                    color: Color(0xFF9CC5A8),
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
             ),
           ],
         ),
         body: _isLoading
-            ? const Center(child: CircularProgressIndicator(color: AppColors.secondary))
-            : _pagePaths.isEmpty
+            ? const Center(
+                child: CircularProgressIndicator(color: AppColors.secondary),
+              )
+            : _entries.isEmpty
                 ? const Center(
-                    child: Text('Tidak ada halaman', style: TextStyle(color: Colors.white70)),
+                    child: Text(
+                      'Tidak ada halaman PDF yang dapat ditampilkan',
+                      style: TextStyle(color: Colors.white70),
+                    ),
                   )
                 : ReorderableImageGrid(
-                    imagePaths: _pagePaths,
+                    imagePaths: _entries.map((e) => e.thumbPath).toList(),
                     onTap: (_) {},
                     onReorder: _onReorder,
                     onLongPressItem: _deletePage,

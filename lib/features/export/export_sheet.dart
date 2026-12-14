@@ -1,0 +1,946 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:path/path.dart' as p;
+import 'package:share_plus/share_plus.dart';
+
+import '../../config/app_theme.dart';
+import '../../models/compression_level.dart';
+import '../../models/scan_document.dart';
+import '../../models/scan_page.dart';
+import '../../services/file_service.dart';
+import '../../services/native_scanner_channel.dart';
+import '../../services/ocr_service.dart';
+import '../../services/pdf_service.dart';
+import '../../services/rust_imaging_service.dart';
+import '../../services/settings_service.dart';
+import '../../src/rust/api/pdf_api.dart';
+
+enum ExportFormat { pdf, jpg }
+
+/// Opens Screen 06: Ekspor & Kompresi Bottom Sheet over dimmed backdrop.
+Future<bool?> showExportDocumentSheet(
+  BuildContext context, {
+  required List<ScanPage> pages,
+  required String initialTitle,
+  ScanDocument? persistedDocument,
+  String? initialWatermarkText,
+}) {
+  return showModalBottomSheet<bool>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (_) => ExportSheet(
+      pages: pages,
+      initialTitle: initialTitle,
+      persistedDocument: persistedDocument,
+      initialWatermarkText: initialWatermarkText,
+    ),
+  );
+}
+
+class ExportSheet extends StatefulWidget {
+  final List<ScanPage> pages;
+  final String initialTitle;
+  final ScanDocument? persistedDocument;
+  final String? initialWatermarkText;
+  final PdfService? pdfService;
+  final RustImagingService? imagingService;
+  final NativeScannerChannel? nativeChannel;
+  final FileService? fileService;
+  final OcrService? ocrService;
+
+  const ExportSheet({
+    super.key,
+    required this.pages,
+    required this.initialTitle,
+    this.persistedDocument,
+    this.initialWatermarkText,
+    this.pdfService,
+    this.imagingService,
+    this.nativeChannel,
+    this.fileService,
+    this.ocrService,
+  });
+
+  @override
+  State<ExportSheet> createState() => _ExportSheetState();
+}
+
+class _ExportSheetState extends State<ExportSheet> {
+  late final PdfService _pdfService;
+  late final RustImagingService _imagingService;
+  late final NativeScannerChannel _nativeChannel;
+  late final FileService _fileService;
+  late final OcrService _ocrService;
+
+  late final TextEditingController _fileNameController;
+  ExportFormat _format = ExportFormat.pdf;
+  double _targetMb = 2.0;
+  bool _makeSearchable = true;
+  bool _showPageNumbers = false;
+  bool _enableWatermark = false;
+  String _watermarkText = 'SALINAN';
+
+  PdfSizeEstimate? _estimate;
+  Timer? _estimateDebounce;
+  bool _isSuggestingName = false;
+  bool _isExporting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _pdfService = widget.pdfService ?? PdfService();
+    _imagingService = widget.imagingService ?? RustImagingService();
+    _nativeChannel = widget.nativeChannel ?? NativeScannerChannel();
+    _fileService = widget.fileService ?? FileService();
+    _ocrService = widget.ocrService ?? OcrService();
+
+    _fileNameController = TextEditingController(
+      text: FileService.sanitizeFileName(widget.initialTitle),
+    );
+
+    final settings = SettingsService.notifier.value;
+    _targetMb = settings.defaultTargetMb.clamp(0.5, 8.0);
+    _makeSearchable = settings.autoOcrOnExport;
+    _showPageNumbers = settings.showPageNumbers;
+    if (widget.initialWatermarkText != null &&
+        widget.initialWatermarkText!.trim().isNotEmpty) {
+      _enableWatermark = true;
+      _watermarkText = widget.initialWatermarkText!.trim();
+    } else if (settings.watermarkText != null &&
+        settings.watermarkText!.trim().isNotEmpty) {
+      _enableWatermark = true;
+      _watermarkText = settings.watermarkText!.trim();
+    }
+
+    _scheduleEstimate(immediate: true);
+  }
+
+  @override
+  void dispose() {
+    _estimateDebounce?.cancel();
+    _fileNameController.dispose();
+    super.dispose();
+  }
+
+  void _scheduleEstimate({bool immediate = false}) {
+    _estimateDebounce?.cancel();
+    if (immediate) {
+      _runEstimate();
+    } else {
+      _estimateDebounce = Timer(
+        const Duration(milliseconds: 50),
+        _runEstimate,
+      );
+    }
+  }
+
+  Future<void> _runEstimate() async {
+    try {
+      final recipes = widget.pages.map((p) => p.recipe).toList();
+      final est = await _pdfService.estimatePdfSize(
+        recipes: recipes,
+        targetSizeMb: _targetMb,
+        makeSearchable: _format == ExportFormat.pdf && _makeSearchable,
+      );
+      if (!mounted) return;
+      setState(() => _estimate = est);
+    } catch (_) {}
+  }
+
+  Future<void> _handleSmartFilenameSuggestion() async {
+    if (_isSuggestingName || widget.pages.isEmpty) return;
+    setState(() => _isSuggestingName = true);
+    try {
+      final firstPage = widget.pages.first;
+      OcrResult? ocr = firstPage.cachedOcr;
+      if (ocr == null) {
+        try {
+          ocr = await _ocrService.recognizeRecipe(firstPage.recipe);
+          firstPage.cachedOcr = ocr;
+        } catch (_) {}
+      }
+
+      final now = DateTime.now();
+      final shortDate = DateFormat('ddMMM').format(now);
+      String candidate = '';
+
+      if (ocr != null && ocr.lines.isNotEmpty) {
+        for (final line in ocr.lines) {
+          final cleaned = line.text
+              .trim()
+              .replaceAll(RegExp(r'[^a-zA-Z0-9\s_-]'), '')
+              .trim();
+          if (cleaned.length >= 4) {
+            final words = cleaned.split(RegExp(r'\s+')).take(4).join('_');
+            candidate = '${words}_$shortDate';
+            break;
+          }
+        }
+      }
+
+      if (candidate.isEmpty) {
+        candidate = 'DocScanner_${DateFormat('ddMMM_HHmm').format(now)}';
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _fileNameController.text = FileService.sanitizeFileName(candidate);
+      });
+    } finally {
+      if (mounted) setState(() => _isSuggestingName = false);
+    }
+  }
+
+  Future<void> _promptEditWatermark() async {
+    final pal = AppPalette.of(context);
+    final ctrl = TextEditingController(text: _watermarkText);
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: pal.sheet,
+        title: Text(
+          'Teks Watermark',
+          style: AppTheme.jakarta(
+            fontSize: 17,
+            fontWeight: FontWeight.w800,
+            color: pal.ink,
+          ),
+        ),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: AppTheme.jakarta(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: pal.ink,
+          ),
+          decoration: const InputDecoration(
+            hintText: 'Misal: SALINAN atau RAHASIA',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            style: FilledButton.styleFrom(backgroundColor: pal.accent),
+            child: const Text('Terapkan'),
+          ),
+        ],
+      ),
+    );
+
+    if (updated != null && mounted) {
+      setState(() {
+        if (updated.isEmpty) {
+          _enableWatermark = false;
+        } else {
+          _watermarkText = updated;
+          _enableWatermark = true;
+        }
+      });
+    }
+  }
+
+  Future<void> _executeExport({required bool shareOnly}) async {
+    if (_isExporting || widget.pages.isEmpty) return;
+    setState(() => _isExporting = true);
+
+    final baseName = FileService.sanitizeFileName(
+      _fileNameController.text.trim().isEmpty
+          ? widget.initialTitle
+          : _fileNameController.text,
+    );
+
+    try {
+      if (_format == ExportFormat.pdf) {
+        final built = await _pdfService.buildPdfFromPages(
+          pages: widget.pages,
+          title: baseName,
+          targetSizeMb: _targetMb,
+          showPageNumbers: _showPageNumbers,
+          watermarkText: _enableWatermark ? _watermarkText : null,
+          makeSearchable: _makeSearchable,
+        );
+
+        if (widget.persistedDocument != null) {
+          final allDocs = await _fileService.loadDocuments();
+          final idx = allDocs
+              .indexWhere((d) => d.id == widget.persistedDocument!.id);
+          if (idx >= 0) {
+            allDocs[idx].pdfPath = built.outputPath;
+            for (int i = 0;
+                i < allDocs[idx].pages.length && i < widget.pages.length;
+                i++) {
+              allDocs[idx].pages[i].cachedOcr = widget.pages[i].cachedOcr;
+            }
+            allDocs[idx].syncMetadataFlags();
+            allDocs[idx].updatedAt = DateTime.now();
+            await _fileService.saveDocuments(allDocs);
+          }
+        }
+
+        if (shareOnly) {
+          if (!mounted) return;
+          Navigator.pop(context, true);
+          await SharePlus.instance.share(
+            ShareParams(
+              files: [XFile(built.outputPath)],
+              subject: baseName,
+            ),
+          );
+        } else {
+          final publicLoc = await _nativeChannel.saveToDownloads(
+            sourcePath: built.outputPath,
+            fileName: p.basename(built.outputPath),
+            mimeType: 'application/pdf',
+          );
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'PDF disimpan di $publicLoc (${_fileService.formatBytes(built.finalBytes.toInt())})',
+                style: const TextStyle(color: Colors.white),
+              ),
+              backgroundColor: AppColors.sage,
+            ),
+          );
+          Navigator.pop(context, true);
+        }
+      } else {
+        final imgDir = await _fileService.getExportedImagesDirectory();
+        final dpi = _estimate?.effectiveDpi ?? 180;
+        final maxDim = (11.69 * dpi).round().clamp(1100, 3400);
+        final quality = CompressionLevel.fromTargetMb(_targetMb).quality;
+        final exportedFiles = <String>[];
+
+        for (int i = 0; i < widget.pages.length; i++) {
+          final suffix = widget.pages.length > 1 ? '_${i + 1}' : '';
+          final fileName = '$baseName$suffix.jpg';
+          final privatePath = p.join(imgDir.path, fileName);
+          await _imagingService.exportPageImage(
+            widget.pages[i].recipe,
+            outputPath: privatePath,
+            quality: quality,
+            maxDimension: maxDim,
+          );
+          exportedFiles.add(privatePath);
+        }
+
+        if (shareOnly) {
+          if (!mounted) return;
+          Navigator.pop(context, true);
+          await SharePlus.instance.share(
+            ShareParams(
+              files: exportedFiles.map(XFile.new).toList(),
+              subject: baseName,
+            ),
+          );
+        } else {
+          String lastDest = 'Download/DocScanner/Foto';
+          int totalBytes = 0;
+          for (final path in exportedFiles) {
+            totalBytes += await File(path).length();
+            lastDest = await _nativeChannel.saveToGallery(
+              sourcePath: path,
+              fileName: p.basename(path),
+            );
+          }
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '${exportedFiles.length} foto disimpan di $lastDest (${_fileService.formatBytes(totalBytes)})',
+                style: const TextStyle(color: Colors.white),
+              ),
+              backgroundColor: AppColors.sage,
+            ),
+          );
+          Navigator.pop(context, true);
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isExporting = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Ekspor gagal: $e',
+            style: const TextStyle(color: Colors.white),
+          ),
+          backgroundColor: AppColors.crimson,
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pal = AppPalette.of(context);
+    final pageCount = widget.pages.length;
+    final isPdf = _format == ExportFormat.pdf;
+    final estMb = _estimate != null
+        ? (_estimate!.estimatedBytes.toDouble() / (1024.0 * 1024.0))
+            .toStringAsFixed(2)
+        : (_targetMb * 0.85).toStringAsFixed(2);
+    final estDpi = _estimate?.effectiveDpi ??
+        (((72.0 + ((_targetMb - 0.5) / 7.5) * 228.0) / 10.0).round() * 10);
+    final unitWord = isPdf ? 'halaman' : 'gambar';
+    final destHint =
+        isPdf ? 'Download/DocScanner/PDF' : 'Download/DocScanner/Foto';
+
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          color: pal.sheet,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
+          border: Border(top: BorderSide(color: pal.border)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: pal.handle,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // Header
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Ekspor Dokumen',
+                            style: AppTheme.jakarta(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800,
+                              color: pal.ink,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '$pageCount halaman · Tujuan: $destHint',
+                            style: AppTheme.jakarta(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: pal.body,
+                              tabular: true,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      tooltip: 'Tutup',
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      style: IconButton.styleFrom(
+                        backgroundColor: pal.surface,
+                        side: BorderSide(color: pal.border),
+                      ),
+                      icon: Icon(
+                        LucideIcons.x,
+                        size: 18,
+                        color: pal.ink,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+
+                // Nama File Field
+                Container(
+                  height: 52,
+                  padding: const EdgeInsets.only(left: 14, right: 8),
+                  decoration: BoxDecoration(
+                    color: pal.surface,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: pal.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _fileNameController,
+                          style: AppTheme.jakarta(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: pal.ink,
+                          ),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            filled: false,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            contentPadding: EdgeInsets.zero,
+                            hintText: 'Nama dokumen',
+                            hintStyle: AppTheme.jakarta(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: pal.mute,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Text(
+                        isPdf ? '.pdf' : '.jpg',
+                        style: AppTheme.jakarta(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: pal.mute,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Material(
+                        color: pal.amber.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(12),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: _isSuggestingName
+                              ? null
+                              : _handleSmartFilenameSuggestion,
+                          child: Container(
+                            constraints: const BoxConstraints(
+                              minHeight: 38,
+                              minWidth: 72,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_isSuggestingName)
+                                  SizedBox(
+                                    width: 13,
+                                    height: 13,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: pal.amber,
+                                    ),
+                                  )
+                                else
+                                  Icon(
+                                    LucideIcons.sparkles,
+                                    size: 14,
+                                    color: pal.amber,
+                                  ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'Saran',
+                                  style: AppTheme.jakarta(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: pal.amberLabel,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // Format Segmented Control
+                Container(
+                  height: 48,
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: pal.track,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: pal.border),
+                  ),
+                  child: Row(
+                    children: [
+                      _buildFormatOption(
+                        pal: pal,
+                        format: ExportFormat.pdf,
+                        icon: LucideIcons.fileText,
+                        label: 'PDF Dokumen',
+                      ),
+                      _buildFormatOption(
+                        pal: pal,
+                        format: ExportFormat.jpg,
+                        icon: LucideIcons.image,
+                        label: 'Gambar JPG',
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // Target Ukuran Card
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: pal.surface,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: pal.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Target ukuran',
+                            style: AppTheme.jakarta(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: pal.ink,
+                            ),
+                          ),
+                          Text(
+                            'Maks ${_targetMb.toStringAsFixed(1)} MB',
+                            style: AppTheme.jakarta(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800,
+                              color: pal.accent,
+                              tabular: true,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: CompressionLevel.values.map((preset) {
+                          final active =
+                              (_targetMb - preset.targetMb).abs() < 0.12;
+                          return Expanded(
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 3),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(999),
+                                onTap: () {
+                                  setState(() => _targetMb = preset.targetMb);
+                                  _scheduleEstimate(immediate: true);
+                                },
+                                child: Container(
+                                  height: 36,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: active ? pal.accent : pal.tray,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    preset.badgeLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTheme.jakarta(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: active ? Colors.white : pal.ink,
+                                      tabular: true,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                      SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          activeTrackColor: pal.sage,
+                          thumbColor: pal.sage,
+                          inactiveTrackColor: pal.track,
+                        ),
+                        child: Slider(
+                          value: _targetMb,
+                          min: 0.5,
+                          max: 8.0,
+                          divisions: 75,
+                          onChanged: (val) {
+                            setState(() {
+                              _targetMb = double.parse(val.toStringAsFixed(1));
+                            });
+                            _scheduleEstimate();
+                          },
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          Text(
+                            'Perkiraan hasil',
+                            style: AppTheme.jakarta(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: pal.mute,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '~ $estMb MB · $pageCount $unitWord · $estDpi dpi',
+                              textAlign: TextAlign.end,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.jakarta(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: pal.body,
+                                tabular: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // Option Switches Card
+                Material(
+                  color: pal.surface,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                    side: BorderSide(color: pal.border),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      Opacity(
+                        opacity: isPdf ? 1.0 : 0.55,
+                        child: SwitchListTile(
+                          title: Text(
+                            'PDF Dapat Dicari (Tanam OCR)',
+                            style: AppTheme.jakarta(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: pal.ink,
+                            ),
+                          ),
+                          value: isPdf && _makeSearchable,
+                          activeThumbColor: Colors.white,
+                          activeTrackColor: pal.sage,
+                          onChanged: isPdf
+                              ? (v) {
+                                  setState(() => _makeSearchable = v);
+                                  _scheduleEstimate(immediate: true);
+                                }
+                              : null,
+                        ),
+                      ),
+                      Divider(height: 1, color: pal.border),
+                      Opacity(
+                        opacity: isPdf ? 1.0 : 0.55,
+                        child: SwitchListTile(
+                          title: Text(
+                            'Nomor Halaman',
+                            style: AppTheme.jakarta(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: pal.ink,
+                            ),
+                          ),
+                          value: isPdf && _showPageNumbers,
+                          activeThumbColor: Colors.white,
+                          activeTrackColor: pal.sage,
+                          onChanged: isPdf
+                              ? (v) => setState(() => _showPageNumbers = v)
+                              : null,
+                        ),
+                      ),
+                      Divider(height: 1, color: pal.border),
+                      Opacity(
+                        opacity: isPdf ? 1.0 : 0.55,
+                        child: ListTile(
+                          onTap: isPdf ? _promptEditWatermark : null,
+                          title: Text(
+                            'Watermark',
+                            style: AppTheme.jakarta(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: pal.ink,
+                            ),
+                          ),
+                          subtitle: Text(
+                            _enableWatermark
+                                ? 'Teks: "$_watermarkText" (ketuk untuk ubah)'
+                                : 'Ketuk untuk atur teks watermark',
+                            style: AppTheme.jakarta(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: pal.body,
+                            ),
+                          ),
+                          trailing: Switch(
+                            value: isPdf && _enableWatermark,
+                            activeThumbColor: Colors.white,
+                            activeTrackColor: pal.sage,
+                            onChanged: isPdf
+                                ? (v) => setState(() => _enableWatermark = v)
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+
+                // Bottom Action Buttons (h=54)
+                SizedBox(
+                  height: 54,
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 124,
+                        height: 54,
+                        child: OutlinedButton.icon(
+                          onPressed: _isExporting
+                              ? null
+                              : () => _executeExport(shareOnly: true),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: pal.sageSoftText,
+                            backgroundColor: pal.surface,
+                            side: BorderSide(
+                              color: pal.sage,
+                              width: 1.5,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          icon: Icon(
+                            LucideIcons.share2,
+                            size: 17,
+                            color: pal.sageSoftText,
+                          ),
+                          label: Text(
+                            'Bagikan',
+                            style: AppTheme.jakarta(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: pal.sageSoftText,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SizedBox(
+                          height: 54,
+                          child: FilledButton.icon(
+                            onPressed: _isExporting
+                                ? null
+                                : () => _executeExport(shareOnly: false),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: pal.accent,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                            icon: _isExporting
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(LucideIcons.download, size: 18),
+                            label: Text(
+                              _isExporting
+                                  ? 'Memproses...'
+                                  : 'Simpan ke Perangkat',
+                              style: AppTheme.jakarta(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFormatOption({
+    required AppPalette pal,
+    required ExportFormat format,
+    required IconData icon,
+    required String label,
+  }) {
+    final active = _format == format;
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          setState(() => _format = format);
+          _scheduleEstimate(immediate: true);
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? pal.surface : Colors.transparent,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: active ? pal.ink : pal.body,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: AppTheme.jakarta(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: active ? pal.ink : pal.body,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
